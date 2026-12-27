@@ -173,6 +173,10 @@ _INFO_TEXTS = {
         "Revert RAM Test",
         "Clears the temporary RAM-only EDID override from debugfs and re-detects your "
         "monitor's native built-in EDID.\n\n"
+        "Why this button stays enabled even when Step 1 is greyed out: after applying Step 1, "
+        "the patched EDID reports range->flags = 0x01 (disabling Step 1), so Revert stays "
+        "available even if you close and reopen the app. Checking debugfs override status "
+        "requires root, so it is kept enabled instead of prompting for your password on startup.\n\n"
         "• Needs password: Yes\n• Affects permanent /etc/firmware/edid/ install: No",
     ),
     "persist": (
