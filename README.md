@@ -92,3 +92,7 @@ All tests use synthetic EDID byte arrays; no real monitor dumps are committed.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Acknowledgements
+
+Diagnostics, root-cause analysis, code implementation, unit tests, and the security/privacy audit were built in collaboration with Antigravity (Google DeepMind AI coding assistant).
