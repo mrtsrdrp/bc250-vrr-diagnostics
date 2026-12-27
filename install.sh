@@ -22,9 +22,11 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$DATA_HOME/vrr-doctor"
 ICON_BASE="$DATA_HOME/icons/hicolor"
+ICON_NAME="bc250-vrr-diagnostics"
 ICON_SCALABLE="$ICON_BASE/scalable/apps"
-ICON_PNG_256="$ICON_BASE/256x256/apps/vrr-doctor.png"
+ICON_PNG_256="$ICON_BASE/256x256/apps/${ICON_NAME}.png"
 DESKTOP_DIR="$DATA_HOME/applications"
+DESKTOP_FILE="$DESKTOP_DIR/${ICON_NAME}.desktop"
 
 if [[ ! -d "$REPO_DIR/vrr_doctor" || ! -f "$REPO_DIR/assets/vrr-doctor.svg" || ! -f "$REPO_DIR/uninstall.sh" ]]; then
   echo "Error: run install.sh from a complete repository directory." >&2
@@ -45,6 +47,13 @@ echo "Installing BC250 VRR Diagnostics (user-space only, no sudo required)..."
 
 mkdir -p "$DATA_HOME" "$BIN_DIR" "$ICON_SCALABLE" "$DESKTOP_DIR"
 
+# Remove legacy vrr-doctor desktop/icon names so Plasma Start Menu drops any stale white-page cache.
+rm -f "$DESKTOP_DIR/vrr-doctor.desktop" \
+  "$ICON_BASE/scalable/apps/vrr-doctor.svg" \
+  "$ICON_BASE/48x48/apps/vrr-doctor.png" \
+  "$ICON_BASE/128x128/apps/vrr-doctor.png" \
+  "$ICON_BASE/256x256/apps/vrr-doctor.png"
+
 # Stage into a sibling temp directory so an interrupted copy never wipes an existing install.
 STAGE_DIR="$(mktemp -d "$DATA_HOME/.vrr-doctor-stage.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
@@ -62,25 +71,25 @@ fi
 mv "$STAGE_DIR" "$APP_DIR"
 trap - EXIT
 
-install -m 644 "$APP_DIR/assets/vrr-doctor.svg" "$ICON_SCALABLE/vrr-doctor.svg"
+install -m 644 "$APP_DIR/assets/vrr-doctor.svg" "$ICON_SCALABLE/${ICON_NAME}.svg"
 
 # Render crisp PNG icon sizes via PyQt6.QtSvg (works reliably in KDE Start Menu without index.theme).
-ICON_TARGET="$ICON_SCALABLE/vrr-doctor.svg"
+ICON_TARGET="$ICON_SCALABLE/${ICON_NAME}.svg"
 if python3 -P -c "import PyQt6.QtSvg" >/dev/null 2>&1; then
-  if python3 -P - "$APP_DIR/assets/vrr-doctor.svg" "$ICON_BASE" <<'PYEOF'
+  if python3 -P - "$APP_DIR/assets/vrr-doctor.svg" "$ICON_BASE" "$ICON_NAME" <<'PYEOF'
 import os, pathlib, sys
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication, QImage, QPainter
 from PyQt6.QtSvg import QSvgRenderer
 
-svg_path, icon_base = sys.argv[1], pathlib.Path(sys.argv[2])
+svg_path, icon_base, icon_name = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 app = QGuiApplication.instance() or QGuiApplication([sys.argv[0], "-platform", "offscreen"])
 renderer = QSvgRenderer(svg_path)
 if renderer.isValid():
     for sz in (48, 128, 256):
         out_dir = icon_base / f"{sz}x{sz}" / "apps"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / "vrr-doctor.png"
+        out_file = out_dir / f"{icon_name}.png"
         if out_file.is_symlink():
             raise SystemExit(f"Refusing to overwrite symlink: {out_file}")
         img = QImage(sz, sz, QImage.Format.Format_ARGB32)
@@ -137,7 +146,7 @@ EXEC_VAL="$(escape_desktop_exec "$BIN_DIR/vrr-doctor")"
 # Absolute Icon path avoids missing hicolor index.theme lookups in KDE Plasma.
 ICON_ESCAPED="${ICON_TARGET//\\/\\\\}"
 
-cat > "$DESKTOP_DIR/vrr-doctor.desktop" <<EOF
+cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Name=BC250 VRR Diagnostics
@@ -149,10 +158,19 @@ Terminal=false
 Categories=Settings;HardwareSettings;
 Keywords=FreeSync;VRR;Adaptive Sync;Display;Monitor;EDID;BC250;
 StartupNotify=true
-StartupWMClass=vrr-doctor
+StartupWMClass=bc250-vrr-diagnostics
 EOF
-chmod 644 "$DESKTOP_DIR/vrr-doctor.desktop"
+chmod 644 "$DESKTOP_FILE"
 
+# Also refresh Plasma caches cleanly.
+if [[ -n "${XDG_CACHE_HOME:-}" && "$XDG_CACHE_HOME" == /* ]] && ! has_ctrl_or_nl "$XDG_CACHE_HOME"; then
+  CACHE_HOME="$XDG_CACHE_HOME"
+else
+  CACHE_HOME="$HOME/.cache"
+fi
+if [[ -f "$CACHE_HOME/icon-cache.kcache" && ! -L "$CACHE_HOME/icon-cache.kcache" ]]; then
+  rm -f "$CACHE_HOME/icon-cache.kcache" || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 fi
@@ -165,7 +183,7 @@ fi
 
 echo "Done!"
 echo "  Start Menu name: BC250 VRR Diagnostics"
-echo "  Desktop entry:   $DESKTOP_DIR/vrr-doctor.desktop"
+echo "  Desktop entry:   $DESKTOP_FILE"
 echo "  Icon:            $ICON_TARGET"
 echo "  GUI command:     $BIN_DIR/vrr-doctor"
 echo "  CLI command:     $BIN_DIR/vrr-doctor-cli"

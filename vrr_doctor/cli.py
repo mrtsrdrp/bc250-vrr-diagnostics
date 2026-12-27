@@ -21,6 +21,7 @@ from .core import (
     scan_connectors,
     scan_system,
 )
+from .updater import check_for_updates
 
 
 def _select_connector(name: str | None):
@@ -60,7 +61,14 @@ def main(argv: list[str] | None = None) -> int:
     p_plan = sub.add_parser("install-plan", help="Show persistent install and revert commands without writing files.")
     p_plan.add_argument("--connector", help="Target connector (e.g. DP-1).")
 
+    sub.add_parser("check-update", help="Manually check GitHub for a newer version (read-only).")
+
     args = parser.parse_args(argv)
+    if args.command == "check-update":
+        res = check_for_updates()
+        print(res.message)
+        return 0
+
     sys_info = scan_system()
 
     if args.command == "report":

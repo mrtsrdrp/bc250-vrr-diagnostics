@@ -46,6 +46,7 @@ from .core import (
     scan_connectors,
     scan_system,
 )
+from .updater import check_for_updates, perform_user_space_update
 
 APP_DISPLAY_NAME = "BC250 VRR Diagnostics"
 
@@ -132,8 +133,9 @@ def _find_app_icon() -> QIcon:
     here = Path(__file__).resolve().parent.parent
     candidates = [
         here / "assets" / "vrr-doctor.svg",
+        Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "bc250-vrr-diagnostics.png",
         Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "vrr-doctor.png",
-        Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "vrr-doctor.svg",
+        Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "bc250-vrr-diagnostics.svg",
     ]
     for p in candidates:
         if p.is_file():
@@ -254,6 +256,12 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_probe.setToolTip("Runs a read-only pkexec check for DPCD 0x00007 and debugfs vrr_range")
         self.btn_probe.clicked.connect(self.deep_probe)
         toolbar.addWidget(self.btn_probe)
+
+        self.btn_update = QPushButton("Check for Updates")
+        self.btn_update.setObjectName("SecondaryBtn")
+        self.btn_update.setToolTip("Manual HTTPS check against GitHub (never runs automatically)")
+        self.btn_update.clicked.connect(self.check_updates)
+        toolbar.addWidget(self.btn_update)
         main_lay.addLayout(toolbar)
 
         # --- Tabs ---
@@ -450,6 +458,48 @@ class VrrDoctorWindow(QMainWindow):
         QApplication.clipboard().setText(self.report_box.toPlainText())
         self.statusBar().showMessage("Copied sanitized report to clipboard (no serials/paths/usernames).")
 
+    def check_updates(self) -> None:
+        self.statusBar().showMessage("Checking GitHub for updates (manual request)...")
+        QApplication.processEvents()
+        try:
+            result = check_for_updates()
+        except Exception as exc:
+            self.statusBar().showMessage("Update check failed.")
+            QMessageBox.warning(self, "Update Check Failed", _format_exc(exc))
+            return
+
+        if not result.update_available:
+            self.statusBar().showMessage(result.message)
+            QMessageBox.information(self, "Up to Date", result.message)
+            return
+
+        confirm = QMessageBox.question(
+            self,
+            "Update Available",
+            f"{result.message}\n\n"
+            "This clones the latest main branch from GitHub into a temporary directory "
+            "and runs user-space install.sh (no sudo, backups and /etc/firmware/edid/ untouched).",
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            self.statusBar().showMessage(f"Update skipped (v{result.latest_version} available).")
+            return
+
+        try:
+            self.statusBar().showMessage("Downloading and installing update...")
+            QApplication.processEvents()
+            output = perform_user_space_update()
+            self.statusBar().showMessage(
+                f"Updated to v{result.latest_version}. Restart the app to load the new version."
+            )
+            QMessageBox.information(
+                self,
+                "Update Complete",
+                f"Updated to v{result.latest_version}. Please close and reopen {APP_DISPLAY_NAME}.\n\n{output}",
+            )
+        except Exception as exc:
+            self.statusBar().showMessage("Update failed.")
+            QMessageBox.critical(self, "Update Failed", _format_exc(exc))
+
     def deep_probe(self) -> None:
         rep = self._current_connector()
         if not rep:
@@ -564,9 +614,9 @@ class VrrDoctorWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("vrr-doctor")
+    app.setApplicationName("bc250-vrr-diagnostics")
     app.setApplicationDisplayName(APP_DISPLAY_NAME)
-    app.setDesktopFileName("vrr-doctor")
+    app.setDesktopFileName("bc250-vrr-diagnostics")
     icon = _find_app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)

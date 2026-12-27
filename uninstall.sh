@@ -31,6 +31,11 @@ fi
 echo "Removing vrr-doctor user-space install..."
 rm -rf "$APP_DIR"
 rm -f "$BIN_DIR/vrr-doctor" "$BIN_DIR/vrr-doctor-cli" "$ICON_FILE" "$DESKTOP_FILE" \
+  "$DATA_HOME/applications/bc250-vrr-diagnostics.desktop" \
+  "$DATA_HOME/icons/hicolor/scalable/apps/bc250-vrr-diagnostics.svg" \
+  "$DATA_HOME/icons/hicolor/48x48/apps/bc250-vrr-diagnostics.png" \
+  "$DATA_HOME/icons/hicolor/128x128/apps/bc250-vrr-diagnostics.png" \
+  "$DATA_HOME/icons/hicolor/256x256/apps/bc250-vrr-diagnostics.png" \
   "$DATA_HOME/icons/hicolor/48x48/apps/vrr-doctor.png" \
   "$DATA_HOME/icons/hicolor/128x128/apps/vrr-doctor.png" \
   "$DATA_HOME/icons/hicolor/256x256/apps/vrr-doctor.png"
