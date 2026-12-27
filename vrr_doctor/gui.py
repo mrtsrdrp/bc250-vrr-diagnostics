@@ -151,6 +151,7 @@ def _make_stat_tile(title: str, value: str) -> QFrame:
     lbl_t = QLabel(title.upper())
     lbl_t.setStyleSheet("font-size: 10px; letter-spacing: 0.6px; color: #94a3b8;")
     lbl_v = QLabel(value)
+    lbl_v.setTextFormat(Qt.TextFormat.PlainText)
     lbl_v.setStyleSheet("font-size: 13px; font-weight: 700;")
     lay.addWidget(lbl_t)
     lay.addWidget(lbl_v)
@@ -173,6 +174,7 @@ def _make_finding_card(level: str, message: str) -> QFrame:
         "border-radius: 5px; padding: 2px 4px; font-size: 10px; font-weight: 700;"
     )
     msg_lbl = QLabel(message)
+    msg_lbl.setTextFormat(Qt.TextFormat.PlainText)
     msg_lbl.setWordWrap(True)
     msg_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
@@ -284,6 +286,7 @@ class VrrDoctorWindow(QMainWindow):
         act_lay.setSpacing(8)
 
         self.patch_status_lbl = QLabel("")
+        self.patch_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.patch_status_lbl.setWordWrap(True)
         self.patch_status_lbl.setStyleSheet("font-size: 12px;")
         act_lay.addWidget(self.patch_status_lbl)
@@ -325,6 +328,7 @@ class VrrDoctorWindow(QMainWindow):
             "<b>Privacy protected:</b> Serial numbers, usernames, hostnames, home paths, "
             "display UUIDs, PCI slots, and raw EDID bytes are stripped from this report."
         )
+        b_lbl.setTextFormat(Qt.TextFormat.RichText)
         b_lbl.setWordWrap(True)
         b_lay.addWidget(b_lbl, 1)
         self.btn_copy = QPushButton("Copy Report")

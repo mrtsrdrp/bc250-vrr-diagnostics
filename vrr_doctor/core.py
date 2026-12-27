@@ -634,7 +634,7 @@ def _build_findings(rep: ConnectorReport) -> list[tuple[str, str]]:
             )
         )
     elif rep.kde_vrr_policy:
-        findings.append(("ok", f"KDE Plasma Adaptive Sync policy: {rep.kde_vrr_policy}."))
+        findings.append(("ok", f"KDE Plasma Adaptive Sync policy: {_md_safe(rep.kde_vrr_policy)}."))
 
     return findings
 

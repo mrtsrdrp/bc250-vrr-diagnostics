@@ -66,9 +66,9 @@ install -m 644 "$APP_DIR/assets/vrr-doctor.svg" "$ICON_SCALABLE/vrr-doctor.svg"
 
 # Render crisp PNG icon sizes via PyQt6.QtSvg (works reliably in KDE Start Menu without index.theme).
 ICON_TARGET="$ICON_SCALABLE/vrr-doctor.svg"
-if python3 -c "import PyQt6.QtSvg" >/dev/null 2>&1; then
-  python3 - "$APP_DIR/assets/vrr-doctor.svg" "$ICON_BASE" <<'PYEOF'
-import pathlib, sys
+if python3 -P -c "import PyQt6.QtSvg" >/dev/null 2>&1; then
+  if python3 -P - "$APP_DIR/assets/vrr-doctor.svg" "$ICON_BASE" <<'PYEOF'
+import os, pathlib, sys
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication, QImage, QPainter
 from PyQt6.QtSvg import QSvgRenderer
@@ -80,15 +80,24 @@ if renderer.isValid():
     for sz in (48, 128, 256):
         out_dir = icon_base / f"{sz}x{sz}" / "apps"
         out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / "vrr-doctor.png"
+        if out_file.is_symlink():
+            raise SystemExit(f"Refusing to overwrite symlink: {out_file}")
         img = QImage(sz, sz, QImage.Format.Format_ARGB32)
         img.fill(Qt.GlobalColor.transparent)
         p = QPainter(img)
         renderer.render(p)
         p.end()
-        img.save(str(out_dir / "vrr-doctor.png"), "PNG")
+        if not img.save(str(out_file), "PNG"):
+            raise SystemExit(f"Failed to save icon: {out_file}")
+        os.chmod(out_file, 0o644)
 PYEOF
-  if [[ -f "$ICON_PNG_256" ]]; then
-    ICON_TARGET="$ICON_PNG_256"
+  then
+    if [[ -f "$ICON_PNG_256" && ! -L "$ICON_PNG_256" ]]; then
+      ICON_TARGET="$ICON_PNG_256"
+    fi
+  else
+    echo "Warning: PNG icon rendering failed; falling back to SVG icon." >&2
   fi
 fi
 
