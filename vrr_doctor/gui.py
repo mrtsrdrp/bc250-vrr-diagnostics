@@ -17,7 +17,6 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -56,6 +55,15 @@ _LEVEL_STYLE = {
     "warn": ("#f59e0b", "WARN", "rgba(245, 158, 11, 0.14)"),
     "error": ("#ef4444", "ISSUE", "rgba(239, 68, 68, 0.14)"),
     "info": ("#38bdf8", "INFO", "rgba(56, 189, 248, 0.14)"),
+}
+
+_DIALOG_BADGE = {
+    "info": ("#38bdf8", "i", "rgba(56, 189, 248, 0.14)"),
+    "success": ("#22c55e", "✓", "rgba(34, 197, 94, 0.14)"),
+    "update": ("#14b8a6", "↑", "rgba(20, 184, 166, 0.14)"),
+    "question": ("#f59e0b", "?", "rgba(245, 158, 11, 0.14)"),
+    "warning": ("#f59e0b", "!", "rgba(245, 158, 11, 0.14)"),
+    "error": ("#ef4444", "×", "rgba(239, 68, 68, 0.14)"),
 }
 
 _STYLESHEET = """
@@ -239,6 +247,189 @@ def _find_app_icon() -> QIcon:
     return QIcon.fromTheme("bc250-vrr-diagnostics")
 
 
+def _mono_font() -> QFont:
+    mono = QFont("monospace")
+    mono.setStyleHint(QFont.StyleHint.Monospace)
+    return mono
+
+
+class StyledDialog(QDialog):
+    """Unified, plain-text-safe modal dialog matching the main dashboard style."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        *,
+        window_title: str,
+        heading: str,
+        message: str,
+        kind: str = "info",
+        preview_label: str = "",
+        preview_text: str = "",
+        details_text: str = "",
+        details_label: str = "Show Details",
+        accept_text: str = "OK",
+        cancel_text: Optional[str] = None,
+        default_accept: bool = True,
+        min_width: int = 470,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(window_title)
+        self.setModal(True)
+        self.setMinimumWidth(min_width)
+        self.setStyleSheet(_STYLESHEET)
+
+        color, glyph, bg = _DIALOG_BADGE.get(kind, _DIALOG_BADGE["info"])
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 16)
+        lay.setSpacing(14)
+
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        badge = QLabel(glyph)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(42, 42)
+        badge.setStyleSheet(
+            f"color: {color}; background-color: {bg}; "
+            f"border: 1.5px solid {color}; border-radius: 21px; "
+            "font-size: 20px; font-weight: 700;"
+        )
+        top.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(4)
+        hdr = QLabel(heading)
+        hdr.setTextFormat(Qt.TextFormat.PlainText)
+        hdr.setWordWrap(True)
+        hdr.setStyleSheet("font-size: 16px; font-weight: 700;")
+        msg = QLabel(message)
+        msg.setTextFormat(Qt.TextFormat.PlainText)
+        msg.setWordWrap(True)
+        msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        msg.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        text_col.addWidget(hdr)
+        text_col.addWidget(msg)
+        top.addLayout(text_col, 1)
+        lay.addLayout(top)
+
+        if preview_text:
+            if preview_label:
+                plbl = QLabel(preview_label.upper())
+                plbl.setTextFormat(Qt.TextFormat.PlainText)
+                plbl.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #94a3b8;")
+                lay.addWidget(plbl)
+            pbox = QPlainTextEdit()
+            pbox.setObjectName("ReportBox")
+            pbox.setReadOnly(True)
+            pbox.setFont(_mono_font())
+            pbox.setPlainText(preview_text)
+            line_count = max(4, min(12, len(preview_text.splitlines()) + 2))
+            pbox.setFixedHeight(min(240, max(116, line_count * 22 + 24)))
+            lay.addWidget(pbox)
+
+        self._details_label = details_label
+        self._details: Optional[QPlainTextEdit] = None
+        self._toggle_btn: Optional[QPushButton] = None
+        if details_text:
+            self._details = QPlainTextEdit()
+            self._details.setObjectName("ReportBox")
+            self._details.setReadOnly(True)
+            self._details.setFont(_mono_font())
+            self._details.setPlainText(details_text)
+            self._details.setFixedHeight(140)
+            self._details.setVisible(False)
+            lay.addWidget(self._details)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        if self._details is not None:
+            self._toggle_btn = QPushButton(details_label)
+            self._toggle_btn.setObjectName("SecondaryBtn")
+            self._toggle_btn.clicked.connect(self._toggle_details)
+            btn_row.addWidget(self._toggle_btn)
+
+        btn_row.addStretch(1)
+
+        if cancel_text:
+            cancel_btn = QPushButton(cancel_text)
+            cancel_btn.setObjectName("SecondaryBtn")
+            cancel_btn.clicked.connect(self.reject)
+            if not default_accept:
+                cancel_btn.setDefault(True)
+            btn_row.addWidget(cancel_btn)
+
+        accept_btn = QPushButton(accept_text)
+        accept_btn.setObjectName("PrimaryBtn")
+        accept_btn.clicked.connect(self.accept)
+        if default_accept:
+            accept_btn.setDefault(True)
+        btn_row.addWidget(accept_btn)
+        lay.addLayout(btn_row)
+
+    def _toggle_details(self) -> None:
+        if self._details is None or self._toggle_btn is None:
+            return
+        show = not self._details.isVisible()
+        self._details.setVisible(show)
+        hide_label = self._details_label.replace("Show ", "Hide ", 1)
+        self._toggle_btn.setText(hide_label if show else self._details_label)
+        self.adjustSize()
+
+
+def _show_styled_message(
+    parent: QWidget,
+    *,
+    title: str,
+    heading: str,
+    message: str,
+    kind: str = "info",
+    details_text: str = "",
+    details_label: str = "Show Details",
+    accept_text: str = "OK",
+) -> None:
+    StyledDialog(
+        parent,
+        window_title=title,
+        heading=heading,
+        message=message,
+        kind=kind,
+        details_text=details_text,
+        details_label=details_label,
+        accept_text=accept_text,
+        default_accept=True,
+    ).exec()
+
+
+def _ask_styled_confirm(
+    parent: QWidget,
+    *,
+    title: str,
+    heading: str,
+    message: str,
+    kind: str = "question",
+    preview_label: str = "",
+    preview_text: str = "",
+    accept_text: str = "Apply",
+    cancel_text: str = "Cancel",
+    min_width: int = 520,
+) -> bool:
+    dlg = StyledDialog(
+        parent,
+        window_title=title,
+        heading=heading,
+        message=message,
+        kind=kind,
+        preview_label=preview_label,
+        preview_text=preview_text,
+        accept_text=accept_text,
+        cancel_text=cancel_text,
+        default_accept=False,
+        min_width=min_width,
+    )
+    return dlg.exec() == QDialog.DialogCode.Accepted
+
+
 def _make_stat_tile(title: str, value: str) -> QFrame:
     tile = QFrame()
     tile.setObjectName("StatTile")
@@ -288,126 +479,10 @@ def _make_info_btn(parent: QWidget, info_key: str) -> QPushButton:
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setToolTip(text)
     btn.setAccessibleName(f"Info about {title}")
-    btn.clicked.connect(lambda: _show_plain_info(parent, title, text))
+    btn.clicked.connect(
+        lambda: _show_styled_message(parent, title="About This Action", heading=title, message=text, kind="info", accept_text="Got It")
+    )
     return btn
-
-
-def _show_plain_info(parent: QWidget, title: str, text: str) -> None:
-    box = QMessageBox(parent)
-    box.setIcon(QMessageBox.Icon.Information)
-    box.setWindowTitle(title)
-    box.setTextFormat(Qt.TextFormat.PlainText)
-    box.setText(text)
-    box.exec()
-
-
-def _show_plain_warning(parent: QWidget, title: str, text: str, critical: bool = False) -> None:
-    box = QMessageBox(parent)
-    box.setIcon(QMessageBox.Icon.Critical if critical else QMessageBox.Icon.Warning)
-    box.setWindowTitle(title)
-    box.setTextFormat(Qt.TextFormat.PlainText)
-    box.setText(text)
-    box.exec()
-
-
-def _ask_plain_question(parent: QWidget, title: str, text: str, detailed_text: str = "") -> bool:
-    box = QMessageBox(parent)
-    box.setIcon(QMessageBox.Icon.Question)
-    box.setWindowTitle(title)
-    box.setTextFormat(Qt.TextFormat.PlainText)
-    box.setText(text)
-    if detailed_text:
-        box.setDetailedText(detailed_text)
-    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    box.setDefaultButton(QMessageBox.StandardButton.No)
-    return box.exec() == QMessageBox.StandardButton.Yes
-
-
-class UpdateCompleteDialog(QDialog):
-    """Polished update-complete dialog with collapsible log and optional restart."""
-
-    def __init__(self, parent: QWidget, version: str, log_output: str) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Update Complete")
-        self.setModal(True)
-        self.setMinimumWidth(460)
-        self.setStyleSheet(_STYLESHEET)
-        self.restart_requested = False
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 20, 20, 16)
-        lay.setSpacing(14)
-
-        top = QHBoxLayout()
-        top.setSpacing(14)
-        badge = QLabel("✓")
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFixedSize(44, 44)
-        badge.setStyleSheet(
-            "color: #22c55e; background-color: rgba(34, 197, 94, 0.14); "
-            "border: 1.5px solid #22c55e; border-radius: 22px; "
-            "font-size: 22px; font-weight: 700;"
-        )
-        top.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(3)
-        heading = QLabel(f"Updated to v{version}")
-        heading.setTextFormat(Qt.TextFormat.PlainText)
-        heading.setStyleSheet("font-size: 16px; font-weight: 700;")
-        sub = QLabel(
-            f"{APP_DISPLAY_NAME} has been updated successfully. "
-            "Restart the app to start using the new version."
-        )
-        sub.setTextFormat(Qt.TextFormat.PlainText)
-        sub.setWordWrap(True)
-        sub.setStyleSheet("font-size: 12px; color: #94a3b8;")
-        text_col.addWidget(heading)
-        text_col.addWidget(sub)
-        top.addLayout(text_col, 1)
-        lay.addLayout(top)
-
-        self._details = QPlainTextEdit()
-        self._details.setObjectName("ReportBox")
-        self._details.setReadOnly(True)
-        self._details.setPlainText(log_output)
-        mono = QFont("monospace")
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        self._details.setFont(mono)
-        self._details.setFixedHeight(130)
-        self._details.setVisible(False)
-        lay.addWidget(self._details)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self._toggle_btn = QPushButton("Show Install Details")
-        self._toggle_btn.setObjectName("SecondaryBtn")
-        self._toggle_btn.clicked.connect(self._toggle_details)
-        btn_row.addWidget(self._toggle_btn)
-
-        btn_row.addStretch(1)
-
-        later_btn = QPushButton("Later")
-        later_btn.setObjectName("SecondaryBtn")
-        later_btn.clicked.connect(self.reject)
-        btn_row.addWidget(later_btn)
-
-        restart_btn = QPushButton("Restart Now")
-        restart_btn.setObjectName("PrimaryBtn")
-        restart_btn.setDefault(True)
-        restart_btn.clicked.connect(self._request_restart)
-        btn_row.addWidget(restart_btn)
-        lay.addLayout(btn_row)
-
-    def _toggle_details(self) -> None:
-        show = not self._details.isVisible()
-        self._details.setVisible(show)
-        self._toggle_btn.setText("Hide Install Details" if show else "Show Install Details")
-        self.adjustSize()
-
-    def _request_restart(self) -> None:
-        self.restart_requested = True
-        self.accept()
 
 
 def _with_info(btn: QPushButton, parent: QWidget, info_key: str) -> QWidget:
@@ -581,9 +656,7 @@ class VrrDoctorWindow(QMainWindow):
         self.report_box = QPlainTextEdit()
         self.report_box.setObjectName("ReportBox")
         self.report_box.setReadOnly(True)
-        mono = QFont("monospace")
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        self.report_box.setFont(mono)
+        self.report_box.setFont(_mono_font())
         rep_lay.addWidget(self.report_box, 1)
 
         self.tabs.addTab(tab_report, "Shareable Report")
@@ -698,34 +771,32 @@ class VrrDoctorWindow(QMainWindow):
             result = check_for_updates()
         except Exception as exc:
             self.statusBar().showMessage("Update check failed.")
-            _show_plain_warning(self, "Update Check Failed", _format_exc(exc))
+            _show_styled_message(self, title="Update Check Failed", heading="Could Not Check Updates", message=_format_exc(exc), kind="warning")
             self.btn_update.setEnabled(True)
             return
 
         if not result.update_available:
             self.statusBar().showMessage(result.message)
-            _show_plain_info(self, "Up to Date", result.message)
+            _show_styled_message(self, title="Up to Date", heading="You're Up to Date", message=result.message, kind="success")
             self.btn_update.setEnabled(True)
             return
 
-        notes_inline = ""
-        details = ""
-        if result.release_notes:
-            if len(result.release_notes) <= 800 and len(result.release_notes.splitlines()) <= 12:
-                notes_inline = f"\n\nRelease notes:\n{result.release_notes}"
-            else:
-                notes_inline = "\n\nRelease notes are available via 'Show Details…' below."
-                details = result.release_notes
-
-        if not _ask_plain_question(
+        confirmed = _ask_styled_confirm(
             self,
-            "Update Available",
-            f"{result.message}{notes_inline}\n\n"
-            f"Target ref: {result.target_ref}\n"
-            "This clones from GitHub into a temporary directory "
-            "and runs user-space install.sh (no sudo, backups and /etc/firmware/edid/ untouched).",
-            detailed_text=details,
-        ):
+            title="Update Available",
+            heading=f"v{result.current_version} → v{result.latest_version}",
+            message=(
+                f"Target ref: {result.target_ref}. Clones from GitHub into a temporary directory "
+                "and runs user-space install.sh (no sudo; backups and /etc/firmware/edid/ untouched)."
+            ),
+            kind="update",
+            preview_label="Release Notes" if result.release_notes else "",
+            preview_text=result.release_notes,
+            accept_text="Update Now",
+            cancel_text="Not Now",
+            min_width=540,
+        )
+        if not confirmed:
             self.statusBar().showMessage(f"Update skipped (v{result.latest_version} available).")
             self.btn_update.setEnabled(True)
             return
@@ -737,9 +808,23 @@ class VrrDoctorWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Updated to v{result.latest_version}. Restart the app to load the new version."
             )
-            dlg = UpdateCompleteDialog(self, result.latest_version, output)
-            dlg.exec()
-            if dlg.restart_requested:
+            dlg = StyledDialog(
+                self,
+                window_title="Update Complete",
+                heading=f"Updated to v{result.latest_version}",
+                message=(
+                    f"{APP_DISPLAY_NAME} has been updated successfully. "
+                    "Restart the app to start using the new version."
+                ),
+                kind="success",
+                details_text=output,
+                details_label="Show Install Details",
+                accept_text="Restart Now",
+                cancel_text="Later",
+                default_accept=True,
+                min_width=480,
+            )
+            if dlg.exec() == QDialog.DialogCode.Accepted:
                 launcher = Path.home() / ".local" / "bin" / "vrr-doctor"
                 if launcher.is_file() and not launcher.is_symlink():
                     QProcess.startDetached(str(launcher), [])
@@ -748,7 +833,7 @@ class VrrDoctorWindow(QMainWindow):
                 QApplication.quit()
         except Exception as exc:
             self.statusBar().showMessage("Update failed.")
-            _show_plain_warning(self, "Update Failed", _format_exc(exc), critical=True)
+            _show_styled_message(self, title="Update Failed", heading="Update Failed", message=_format_exc(exc), kind="error")
         finally:
             self.btn_update.setEnabled(True)
 
@@ -765,7 +850,7 @@ class VrrDoctorWindow(QMainWindow):
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("Deep Probe cancelled — no password entered, nothing changed.")
                 return
-            _show_plain_warning(self, "Deep Probe Failed", _format_exc(exc))
+            _show_styled_message(self, title="Deep Probe Failed", heading="Deep Probe Failed", message=_format_exc(exc), kind="warning")
 
     def test_runtime_fix(self) -> None:
         rep = self._current_connector()
@@ -775,20 +860,28 @@ class VrrDoctorWindow(QMainWindow):
             raw = Path(rep.edid_path).read_bytes()
             _, meta = patch_edid_range_flag(raw)
         except Exception as exc:
-            _show_plain_warning(self, "Patch Validation Failed", _format_exc(exc), critical=True)
+            _show_styled_message(self, title="Patch Validation Failed", heading="Cannot Patch EDID", message=_format_exc(exc), kind="error")
             return
 
-        if not _ask_plain_question(
+        diff_preview = (
+            f"Connector:    {rep.short_name}\n"
+            f"Range flag:   {meta['flags_offset']}  {meta['old_flag']} -> {meta['new_flag']} (Range Limits Only)\n"
+            f"EDID csum:    0x7f  {meta['old_checksum']} -> {meta['new_checksum']}"
+        )
+        if not _ask_styled_confirm(
             self,
-            "Confirm RAM-Only Test",
-            "This saves a private backup + patched EDID under ~/.local/state/vrr-doctor/ "
-            "and applies a temporary debugfs override.\n\n"
-            f"Connector: {rep.short_name}\n"
-            f"Exact 2-byte diff: {meta['flags_offset']} {meta['old_flag']} -> {meta['new_flag']}, "
-            f"0x7f {meta['old_checksum']} -> {meta['new_checksum']}\n\n"
-            "Nothing is saved to boot/firmware. Your screen will blink once.\n"
-            "If anything goes wrong, rebooting restores stock state immediately.\n\n"
-            "Proceed?",
+            title="Confirm RAM-Only Test",
+            heading=f"Test 2-Byte EDID Fix on {rep.short_name}?",
+            message=(
+                "Saves a private backup + patched EDID under ~/.local/state/vrr-doctor/ and loads "
+                "a temporary debugfs override. Nothing is saved to boot or firmware — your screen "
+                "will blink once, and rebooting always restores stock state."
+            ),
+            kind="question",
+            preview_label="Exact 2-Byte Diff",
+            preview_text=diff_preview,
+            accept_text="Run RAM Test",
+            cancel_text="Cancel",
         ):
             return
 
@@ -805,7 +898,7 @@ class VrrDoctorWindow(QMainWindow):
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("RAM-only test cancelled — no override applied.")
                 return
-            _show_plain_warning(self, "Runtime Test Failed", _format_exc(exc), critical=True)
+            _show_styled_message(self, title="Runtime Test Failed", heading="RAM-Only Test Failed", message=_format_exc(exc), kind="error")
 
     def revert_test(self) -> None:
         rep = self._current_connector()
@@ -820,7 +913,7 @@ class VrrDoctorWindow(QMainWindow):
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("Revert cancelled — nothing changed.")
                 return
-            _show_plain_warning(self, "Revert Failed", _format_exc(exc), critical=True)
+            _show_styled_message(self, title="Revert Failed", heading="Revert Failed", message=_format_exc(exc), kind="error")
 
     def install_persistent(self) -> None:
         rep = self._current_connector()
@@ -833,27 +926,34 @@ class VrrDoctorWindow(QMainWindow):
             preview_path = bundle[1] if bundle else Path(STATE_ROOT) / "<timestamp>" / make_edid_filename(rep)
             plan = build_bazzite_install_plan(self.sys_info, rep, preview_path)
         except Exception as exc:
-            _show_plain_warning(self, "Install Plan Failed", _format_exc(exc), critical=True)
+            _show_styled_message(self, title="Install Plan Failed", heading="Could Not Build Plan", message=_format_exc(exc), kind="error")
             return
 
         if not plan["supported"]:
-            _show_plain_info(
+            _show_styled_message(
                 self,
-                "Manual Install Needed",
-                f"{plan['reason']}\n\nUse `vrr-doctor-cli patch` or Step 1 first to generate a patched EDID.",
+                title="Manual Install Needed",
+                heading="Automatic Install Unavailable",
+                message=f"{plan['reason']}\n\nUse `vrr-doctor-cli patch` or Step 1 first to generate a patched EDID.",
+                kind="info",
             )
             return
 
-        preview = (
-            f"Exact persistent changes for {rep.short_name} (Bazzite / rpm-ostree):\n\n"
-            + "\n".join(f"• {c}" for c in plan["install_commands"])
-            + "\n\nNote: "
-            + plan["reason"]
-            + "\n\nYour previous GRUB deployment remains intact as a fallback.\n"
-            "A revert script will be saved in your private backup folder.\n\n"
-            "Apply these persistent changes now?"
-        )
-        if not _ask_plain_question(self, "Confirm Persistent Install", preview):
+        if not _ask_styled_confirm(
+            self,
+            title="Confirm Persistent Install",
+            heading=f"Install Persistent Fix for {rep.short_name}?",
+            message=(
+                f"{plan['reason']}\n\nYour previous GRUB deployment stays intact as a fallback, "
+                "and a revert script is saved in your private backup folder."
+            ),
+            kind="question",
+            preview_label="Exact Changes (Bazzite / rpm-ostree)",
+            preview_text="\n".join(plan["install_commands"]),
+            accept_text="Install Permanently",
+            cancel_text="Cancel",
+            min_width=580,
+        ):
             return
 
         try:
@@ -865,13 +965,25 @@ class VrrDoctorWindow(QMainWindow):
             output = apply_bazzite_persistent(
                 self.sys_info, rep, patched_path, bundle_dir, use_pkexec=True
             )
-            _show_plain_info(self, "Persistent Install Result", output)
+            _show_styled_message(
+                self,
+                title="Persistent Install Complete",
+                heading="Persistent Fix Staged",
+                message=(
+                    "The EDID override and kernel arguments have been staged for your next boot. "
+                    "Reboot when ready to verify FreeSync / VRR stays active."
+                ),
+                kind="success",
+                details_text=output,
+                details_label="Show Install Details",
+                accept_text="Done",
+            )
             self.statusBar().showMessage("Persistent install staged. Reboot to verify before deleting any backup.")
         except Exception as exc:
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("Persistent install cancelled — nothing changed.")
                 return
-            _show_plain_warning(self, "Persistent Install Failed", _format_exc(exc), critical=True)
+            _show_styled_message(self, title="Persistent Install Failed", heading="Install Failed", message=_format_exc(exc), kind="error")
 
 
 def main() -> int:
