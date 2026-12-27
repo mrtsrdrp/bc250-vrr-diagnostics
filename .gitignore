@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.bin
+*.edid
+*.log
+journal.md
+revert_persistent.sh
+dist/
+build/
+*.egg-info/
+.venv/
+.pytest_cache/

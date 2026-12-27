@@ -1,0 +1,800 @@
+"""Core read-only diagnostics, strict EDID patcher, and PII-scrubbed reporter."""
+
+from __future__ import annotations
+
+import ctypes
+import dataclasses
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Optional
+
+# DRM ioctl constants (Linux x86_64/arm64 standard layout)
+DRM_IOCTL_MODE_GETCONNECTOR = 0xC05064A7
+DRM_IOCTL_MODE_GETPROPERTY = 0xC04064AA
+
+EDID_RANGE_TAG = 0xFD
+EDID_NAME_TAG = 0xFC
+EDID_FLAG_DEFAULT_GTF = 0x00
+EDID_FLAG_RANGE_LIMITS_ONLY = 0x01
+EDID_FLAG_SECONDARY_GTF = 0x02
+EDID_FLAG_CVT = 0x04
+
+EDID_RANGE_FLAG_NAMES = {
+    EDID_FLAG_DEFAULT_GTF: "Default GTF (0x00)",
+    EDID_FLAG_RANGE_LIMITS_ONLY: "Range Limits Only (0x01)",
+    EDID_FLAG_SECONDARY_GTF: "Secondary GTF (0x02)",
+    EDID_FLAG_CVT: "CVT (0x04)",
+}
+
+
+class _DrmModeGetConnector(ctypes.Structure):
+    _fields_ = [
+        ("encoders_ptr", ctypes.c_uint64),
+        ("modes_ptr", ctypes.c_uint64),
+        ("props_ptr", ctypes.c_uint64),
+        ("prop_values_ptr", ctypes.c_uint64),
+        ("count_modes", ctypes.c_uint32),
+        ("count_props", ctypes.c_uint32),
+        ("count_encoders", ctypes.c_uint32),
+        ("encoder_id", ctypes.c_uint32),
+        ("connector_id", ctypes.c_uint32),
+        ("connector_type", ctypes.c_uint32),
+        ("connector_type_id", ctypes.c_uint32),
+        ("connection", ctypes.c_uint32),
+        ("mm_width", ctypes.c_uint32),
+        ("mm_height", ctypes.c_uint32),
+        ("subpixel", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+    ]
+
+
+class _DrmModePropertyEnum(ctypes.Structure):
+    _fields_ = [
+        ("value", ctypes.c_uint64),
+        ("name", ctypes.c_char * 32),
+    ]
+
+
+class _DrmModeGetProperty(ctypes.Structure):
+    _fields_ = [
+        ("values_ptr", ctypes.c_uint64),
+        ("enum_blob_ptr", ctypes.c_uint64),
+        ("prop_id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("name", ctypes.c_char * 32),
+        ("count_values", ctypes.c_uint32),
+        ("count_enum_blobs", ctypes.c_uint32),
+    ]
+
+
+@dataclasses.dataclass
+class RangeDescriptor:
+    offset: int
+    flags_offset: int
+    flags: int
+    pad2: int
+    min_vfreq: int
+    max_vfreq: int
+    min_hfreq_khz: int
+    max_hfreq_khz: int
+    max_pclk_mhz: int
+
+
+@dataclasses.dataclass
+class EdidAnalysis:
+    size: int
+    blocks: int
+    checksums_ok: bool
+    revision: int
+    manufacturer: str
+    product_code: int
+    model_name: str
+    continuous_freq: bool
+    range_desc: Optional[RangeDescriptor]
+    has_amd_vsdb: bool
+    amd_vsdb_min_hz: Optional[int]
+    amd_vsdb_max_hz: Optional[int]
+    amd_vsdb_caps: Optional[int]
+    has_displayid_vrr_block: bool
+    max_mode_hfreq_khz: Optional[float]
+    patchable_range_flag: bool
+    patch_reason: str
+    sha256: str
+
+
+@dataclasses.dataclass
+class ConnectorReport:
+    card: str
+    connector: str
+    short_name: str
+    connector_id: Optional[int]
+    enabled: str
+    modes_sample: list[str]
+    vrr_capable: Optional[int]
+    max_bpc: Optional[int]
+    colorspace: Optional[str]
+    subconnector: Optional[str]
+    hdr_metadata_active: bool
+    vrr_range_min: Optional[int]
+    vrr_range_max: Optional[int]
+    dpcd_rev: Optional[int]
+    dpcd_max_downspread: Optional[int]
+    dpcd_ignore_msa: Optional[bool]
+    dpcd_ext_ignore_msa: Optional[bool]
+    kde_vrr_policy: Optional[str]
+    edid: Optional[EdidAnalysis]
+    edid_path: str
+    dp_aux_path: Optional[str]
+    findings: list[tuple[str, str]]  # (level: ok|warn|error|info, message)
+
+
+@dataclasses.dataclass
+class SystemInfo:
+    os_pretty: str
+    kernel_release: str
+    is_ostree: bool
+    has_rpm_ostree: bool
+    initramfs_regenerate: bool
+    session_type: str
+    desktop: str
+    gpu_summary: list[str]
+    cmdline_issues: list[str]
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _md_safe(value: str) -> str:
+    """Strip control chars and backticks before placing strings into markdown."""
+    cleaned = "".join(ch for ch in value if 32 <= ord(ch) < 127 and ch != "`")
+    return cleaned.strip()
+
+
+def _decode_manufacturer(raw: bytes) -> str:
+    word = (raw[0] << 8) | raw[1]
+    chars = [
+        chr(((word >> 10) & 0x1F) + 64),
+        chr(((word >> 5) & 0x1F) + 64),
+        chr((word & 0x1F) + 64),
+    ]
+    if all("A" <= c <= "Z" for c in chars):
+        return "".join(chars)
+    return "UNK"
+
+
+def _parse_descriptor_text(desc: bytes) -> str:
+    txt = desc[5:18].split(b"\n", 1)[0]
+    cleaned = "".join(chr(b) for b in txt if 32 <= b < 127 and chr(b) != "`").strip()
+    return cleaned
+
+
+def _parse_amd_vsdb(block: bytes) -> tuple[bool, Optional[int], Optional[int], Optional[int]]:
+    if len(block) < 128 or block[0] != 0x02:
+        return False, None, None, None
+    dtd_start = block[2]
+    if dtd_start < 4 or dtd_start > 127:
+        return False, None, None, None
+    i = 4
+    while i < dtd_start:
+        header = block[i]
+        tag = (header >> 5) & 0x07
+        length = header & 0x1F
+        if i + 1 + length > dtd_start:
+            break
+        payload = block[i + 1 : i + 1 + length]
+        if tag == 3 and len(payload) >= 7:
+            # AMD FreeSync OUI 00-00-1A stored little-endian: 1a 00 00
+            if payload[0] == 0x1A and payload[1] == 0x00 and payload[2] == 0x00:
+                caps = payload[4]
+                min_hz = payload[5]
+                max_hz = payload[6]
+                return True, min_hz, max_hz, caps
+        i += 1 + length
+    return False, None, None, None
+
+
+def _has_displayid_vrr(edid: bytes) -> bool:
+    ext_count = edid[0x7E]
+    for blk in range(1, min(ext_count + 1, len(edid) // 128)):
+        b = edid[blk * 128 : (blk + 1) * 128]
+        if b[0] != 0x70:
+            continue
+        payload_len = b[2]
+        idx = 5
+        # Byte 126 is DisplayID checksum; byte 127 is EDID extension checksum.
+        end = min(5 + payload_len, 126)
+        while idx + 3 <= end:
+            tag = b[idx]
+            dlen = b[idx + 2]
+            if idx + 3 + dlen > end:
+                break
+            if tag == 0x25:
+                return True
+            if dlen == 0 and tag == 0x00:
+                break
+            idx += 3 + dlen
+    return False
+
+
+def _max_displayid_hfreq_khz(edid: bytes) -> Optional[float]:
+    max_khz: Optional[float] = None
+    ext_count = edid[0x7E]
+    for blk in range(1, min(ext_count + 1, len(edid) // 128)):
+        b = edid[blk * 128 : (blk + 1) * 128]
+        if b[0] != 0x70:
+            continue
+        idx = 5
+        end = min(5 + b[2], 126)
+        while idx + 3 <= end:
+            tag, _, dlen = b[idx], b[idx + 1], b[idx + 2]
+            block_end = idx + 3 + dlen
+            if block_end > end:
+                break
+            if tag == 0x03 and dlen >= 20:
+                for off in range(idx + 3, block_end - 19, 20):
+                    d = b[off : off + 20]
+                    if len(d) < 20:
+                        break
+                    pclk_10khz = (d[0] | (d[1] << 8) | (d[2] << 16)) + 1
+                    hactive = (d[4] | (d[5] << 8)) + 1
+                    hblank = (d[6] | (d[7] << 8)) + 1
+                    htotal = hactive + hblank
+                    if htotal > 0:
+                        hfreq_khz = (pclk_10khz * 10.0) / htotal
+                        if max_khz is None or hfreq_khz > max_khz:
+                            max_khz = round(hfreq_khz, 2)
+            if dlen == 0 and tag == 0x00:
+                break
+            idx = block_end
+    return max_khz
+
+
+def analyze_edid(data: bytes) -> EdidAnalysis:
+    """Analyze raw EDID bytes without retaining serial numbers or raw dumps."""
+    if len(data) < 128 or len(data) > 1024 or len(data) % 128 != 0:
+        raise ValueError(f"Invalid EDID length: {len(data)} (expected 128..1024, multiple of 128)")
+    if data[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        raise ValueError("Invalid EDID header")
+
+    blocks = len(data) // 128
+    checksums_ok = all(sum(data[i * 128 : (i + 1) * 128]) % 256 == 0 for i in range(blocks))
+    major_version = data[18]
+    revision = data[19]
+    manufacturer = _decode_manufacturer(data[8:10])
+    product_code = data[10] | (data[11] << 8)
+    continuous_freq = bool(data[24] & 0x01)
+    model_name = "Unknown"
+    range_desc: Optional[RangeDescriptor] = None
+
+    for off in (0x36, 0x48, 0x5A, 0x6C):
+        d = data[off : off + 18]
+        if d[0] == 0 and d[1] == 0 and d[2] == 0:
+            tag = d[3]
+            if tag == EDID_NAME_TAG:
+                name = _parse_descriptor_text(d)
+                if name:
+                    model_name = name
+            elif tag == EDID_RANGE_TAG and range_desc is None:
+                # Match Linux drm_edid.c: use the first 0xFD descriptor.
+                pad2 = d[4]
+                min_v = d[5] + (255 if major_version == 1 and revision >= 4 and (pad2 & 0x02) else 0)
+                max_v = d[6] + (255 if major_version == 1 and revision >= 4 and (pad2 & 0x01) else 0)
+                min_h = d[7] + (255 if major_version == 1 and revision >= 4 and (pad2 & 0x08) else 0)
+                max_h = d[8] + (255 if major_version == 1 and revision >= 4 and (pad2 & 0x04) else 0)
+                range_desc = RangeDescriptor(
+                    offset=off,
+                    flags_offset=off + 10,
+                    flags=d[10],
+                    pad2=pad2,
+                    min_vfreq=min_v,
+                    max_vfreq=max_v,
+                    min_hfreq_khz=min_h,
+                    max_hfreq_khz=max_h,
+                    max_pclk_mhz=d[9] * 10,
+                )
+
+    has_vsdb, vsdb_min, vsdb_max, vsdb_caps = False, None, None, None
+    ext_count = data[0x7E]
+    for blk in range(1, min(ext_count + 1, blocks)):
+        found, mn, mx, caps = _parse_amd_vsdb(data[blk * 128 : (blk + 1) * 128])
+        if found:
+            has_vsdb, vsdb_min, vsdb_max, vsdb_caps = found, mn, mx, caps
+            break
+
+    has_did_vrr = _has_displayid_vrr(data)
+    max_mode_hfreq = _max_displayid_hfreq_khz(data)
+
+    patchable = False
+    reason = "EDID does not match the safe 2-byte range->flags patch pattern."
+    if not checksums_ok:
+        reason = "Refusing to patch: existing EDID checksums are invalid."
+    elif major_version != 1 or revision < 4:
+        reason = f"EDID version {major_version}.{revision} (< 1.4); DRM requires EDID 1.4+ for monitor_range."
+    elif not continuous_freq:
+        reason = "EDID does not set the continuous-frequencies bit (byte 24 bit 0)."
+    elif range_desc is None:
+        reason = "No Display Range Limits (0xFD) descriptor found in base EDID."
+    elif range_desc.flags == EDID_FLAG_RANGE_LIMITS_ONLY:
+        reason = "range->flags is already 0x01 (Range Limits Only); no EDID patch needed."
+    elif range_desc.flags != EDID_FLAG_DEFAULT_GTF:
+        fname = EDID_RANGE_FLAG_NAMES.get(range_desc.flags, f"0x{range_desc.flags:02x}")
+        reason = f"range->flags is {fname}; only 0x00 (Default GTF) is safely auto-patched."
+    elif range_desc.max_vfreq - range_desc.min_vfreq <= 10:
+        reason = f"Refresh range ({range_desc.min_vfreq}-{range_desc.max_vfreq} Hz) is too narrow."
+    else:
+        patchable = True
+        reason = (
+            f"Safe 2-byte patch available: offset 0x{range_desc.flags_offset:02x} "
+            f"0x00 -> 0x01 (Range Limits Only), plus base EDID checksum update at 0x7f."
+        )
+
+    return EdidAnalysis(
+        size=len(data),
+        blocks=blocks,
+        checksums_ok=checksums_ok,
+        revision=revision,
+        manufacturer=manufacturer,
+        product_code=product_code,
+        model_name=model_name,
+        continuous_freq=continuous_freq,
+        range_desc=range_desc,
+        has_amd_vsdb=has_vsdb,
+        amd_vsdb_min_hz=vsdb_min,
+        amd_vsdb_max_hz=vsdb_max,
+        amd_vsdb_caps=vsdb_caps,
+        has_displayid_vrr_block=has_did_vrr,
+        max_mode_hfreq_khz=max_mode_hfreq,
+        patchable_range_flag=patchable,
+        patch_reason=reason,
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+
+def patch_edid_range_flag(data: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Safely patch range->flags 0x00 -> 0x01 and recompute base EDID checksum.
+
+    Raises ValueError unless all strict safety preconditions pass.
+    """
+    info = analyze_edid(data)
+    if not info.patchable_range_flag or info.range_desc is None:
+        raise ValueError(info.patch_reason)
+
+    patched = bytearray(data)
+    off = info.range_desc.flags_offset
+    old_flag = patched[off]
+    old_csum = patched[0x7F]
+
+    patched[off] = EDID_FLAG_RANGE_LIMITS_ONLY
+    patched[0x7F] = (256 - (sum(patched[:0x7F]) % 256)) % 256
+
+    blocks = len(patched) // 128
+    for i in range(blocks):
+        if sum(patched[i * 128 : (i + 1) * 128]) % 256 != 0:
+            raise ValueError(f"Checksum verification failed for block {i}")
+
+    diff_offsets = [i for i in range(len(data)) if data[i] != patched[i]]
+    if diff_offsets != [off, 0x7F]:
+        raise ValueError(f"Unexpected modified offsets: {diff_offsets}")
+
+    meta = {
+        "flags_offset": f"0x{off:02x}",
+        "old_flag": f"0x{old_flag:02x}",
+        "new_flag": f"0x{patched[off]:02x}",
+        "old_checksum": f"0x{old_csum:02x}",
+        "new_checksum": f"0x{patched[0x7F]:02x}",
+        "orig_sha256": hashlib.sha256(data).hexdigest(),
+        "patched_sha256": hashlib.sha256(bytes(patched)).hexdigest(),
+        "bytes_changed": 2,
+    }
+    return bytes(patched), meta
+
+
+def _query_drm_connector_props(card: str, connector_id: int) -> dict[str, Any]:
+    dev_path = f"/dev/dri/{card}"
+    out: dict[str, Any] = {}
+    if not os.path.exists(dev_path):
+        return out
+    try:
+        fd = os.open(dev_path, os.O_RDONLY)
+    except OSError:
+        return out
+    try:
+        c = _DrmModeGetConnector()
+        c.connector_id = connector_id
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, c)
+        if c.count_props == 0:
+            return out
+        props = (ctypes.c_uint32 * c.count_props)()
+        vals = (ctypes.c_uint64 * c.count_props)()
+        c.props_ptr = ctypes.addressof(props)
+        c.prop_values_ptr = ctypes.addressof(vals)
+        c.count_modes = 0
+        c.count_encoders = 0
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, c)
+        for pid, val in zip(props, vals):
+            p = _DrmModeGetProperty()
+            p.prop_id = pid
+            fcntl.ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, p)
+            name = p.name.decode(errors="replace")
+            if p.count_enum_blobs:
+                enums = (_DrmModePropertyEnum * p.count_enum_blobs)()
+                p.enum_blob_ptr = ctypes.addressof(enums)
+                p.count_values = 0
+                fcntl.ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, p)
+                enum_map = {e.value: e.name.decode(errors="replace") for e in enums}
+                out[name] = enum_map.get(val, str(val))
+            else:
+                out[name] = int(val)
+    except OSError:
+        return out
+    finally:
+        os.close(fd)
+    return out
+
+
+def _read_kde_vrr_policy(short_name: str, manufacturer: str, product_code: int) -> Optional[str]:
+    cfg_path = Path.home() / ".config" / "kwinoutputconfig.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cfg, list):
+        return None
+    for section in cfg:
+        if not isinstance(section, dict) or section.get("name") != "outputs":
+            continue
+        data = section.get("data")
+        if not isinstance(data, list):
+            continue
+        for entry in data:
+            if not isinstance(entry, dict) or entry.get("connectorName") != short_name:
+                continue
+            ident = str(entry.get("edidIdentifier", ""))
+            # Match manufacturer + product code only; never expose serial/week/UUID
+            if ident.startswith(f"{manufacturer} {product_code} "):
+                val = entry.get("vrrPolicy")
+                return str(val) if isinstance(val, str) and val else None
+    return None
+
+
+def _detect_gpu_summary() -> list[str]:
+    if not shutil.which("lspci"):
+        return []
+    try:
+        out = subprocess.check_output(["lspci", "-nn"], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return []
+    gpus: list[str] = []
+    for line in out.splitlines():
+        if any(k in line for k in ("VGA compatible controller", "Display controller", "3D controller")):
+            parts = line.split(": ", 1)
+            gpus.append(_md_safe(parts[1] if len(parts) == 2 else line))
+    return gpus
+
+
+def _check_cmdline_issues(cmdline: str) -> list[str]:
+    issues: list[str] = []
+    if any(tok.startswith("video=video=") for tok in cmdline.split()):
+        issues.append("Duplicated 'video=video=' prefix detected in kernel cmdline (value omitted).")
+    return issues
+
+
+def scan_system() -> SystemInfo:
+    """Gather minimal, non-identifying system metadata."""
+    os_pretty = "Linux"
+    os_release = Path("/etc/os-release")
+    if os_release.is_file():
+        for line in _read_text(os_release).splitlines():
+            if line.startswith("PRETTY_NAME="):
+                os_pretty = _md_safe(line.split("=", 1)[1].strip("\"'"))
+                break
+    kernel_release = _md_safe(os.uname().release)
+    is_ostree = Path("/run/ostree-booted").exists()
+    has_rpm_ostree = bool(shutil.which("rpm-ostree"))
+    initramfs_regen = False
+    if is_ostree and has_rpm_ostree:
+        try:
+            st = subprocess.check_output(
+                ["rpm-ostree", "status"], text=True, stderr=subprocess.DEVNULL, timeout=15
+            )
+            initramfs_regen = "Initramfs: regenerate" in st
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+
+    cmdline = _read_text(Path("/proc/cmdline"))
+    return SystemInfo(
+        os_pretty=os_pretty,
+        kernel_release=kernel_release,
+        is_ostree=is_ostree,
+        has_rpm_ostree=has_rpm_ostree,
+        initramfs_regenerate=initramfs_regen,
+        session_type=_md_safe(os.environ.get("XDG_SESSION_TYPE", "unknown")),
+        desktop=_md_safe(os.environ.get("XDG_CURRENT_DESKTOP", "unknown")),
+        gpu_summary=_detect_gpu_summary(),
+        cmdline_issues=_check_cmdline_issues(cmdline),
+    )
+
+
+def _find_dp_aux_device(conn_dir: Path) -> Optional[str]:
+    try:
+        children = list(conn_dir.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        if child.name.startswith("drm_dp_aux"):
+            candidate = f"/dev/{child.name}"
+            if os.path.exists(candidate):
+                return candidate
+    return None
+
+
+def _build_findings(rep: ConnectorReport) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    if rep.subconnector:
+        if rep.subconnector == "Native":
+            findings.append(("ok", "Direct/native connection (no active adapter/PCON detected)."))
+        elif rep.subconnector == "HDMI" and rep.short_name.startswith("DP-"):
+            findings.append(
+                ("warn", "DP-to-HDMI adapter (PCON) detected; VRR requires kernel PCON support.")
+            )
+    if rep.edid:
+        if not rep.edid.checksums_ok:
+            findings.append(("error", "EDID checksum validation failed."))
+        if rep.edid.continuous_freq:
+            findings.append(("ok", "EDID advertises continuous frequencies."))
+        else:
+            findings.append(("warn", "EDID does not advertise continuous frequencies."))
+
+        rd = rep.edid.range_desc
+        if rd:
+            fname = EDID_RANGE_FLAG_NAMES.get(rd.flags, f"0x{rd.flags:02x}")
+            if rd.flags == EDID_FLAG_RANGE_LIMITS_ONLY:
+                findings.append(
+                    ("ok", f"EDID range descriptor flags are 0x01 ({rd.min_vfreq}-{rd.max_vfreq} Hz).")
+                )
+            elif rd.flags == EDID_FLAG_DEFAULT_GTF:
+                findings.append(
+                    (
+                        "error",
+                        f"EDID range descriptor uses {fname} instead of 0x01 "
+                        "(Range Limits Only). Linux drm_edid.c ignores "
+                        f"{rd.min_vfreq}-{rd.max_vfreq} Hz for VRR.",
+                    )
+                )
+            else:
+                findings.append(("warn", f"EDID range descriptor flags are {fname} (not 0x01)."))
+
+            if rep.edid.max_mode_hfreq_khz and rep.edid.max_mode_hfreq_khz > rd.max_hfreq_khz:
+                findings.append(
+                    (
+                        "info",
+                        f"Highest DisplayID timing uses {rep.edid.max_mode_hfreq_khz} kHz Hfreq, "
+                        f"above EDID range max ({rd.max_hfreq_khz} kHz). Test highest refresh for stability.",
+                    )
+                )
+        else:
+            findings.append(("warn", "No base EDID Display Range Limits (0xFD) descriptor found."))
+
+        if rep.edid.has_amd_vsdb:
+            findings.append(
+                (
+                    "info",
+                    f"AMD FreeSync VSDB present ({rep.edid.amd_vsdb_min_hz}-"
+                    f"{rep.edid.amd_vsdb_max_hz} Hz, caps=0x{rep.edid.amd_vsdb_caps:02x}). "
+                    "Note: amdgpu ignores this block on native DisplayPort.",
+                )
+            )
+        if rep.edid.has_displayid_vrr_block:
+            findings.append(("ok", "DisplayID Adaptive-Sync block (tag 0x25) present."))
+    else:
+        findings.append(("error", "Could not read or parse EDID from sysfs."))
+
+    if rep.dpcd_ignore_msa is True and rep.dpcd_max_downspread is not None:
+        findings.append(
+            ("ok", f"DPCD 0x00007=0x{rep.dpcd_max_downspread:02x}: IGNORE_MSA_TIMING_PARAM is ON.")
+        )
+    elif rep.dpcd_ignore_msa is False and rep.dpcd_max_downspread is not None:
+        findings.append(
+            (
+                "error",
+                f"DPCD 0x00007=0x{rep.dpcd_max_downspread:02x}: IGNORE_MSA_TIMING_PARAM is OFF. "
+                "Enable FreeSync/Adaptive-Sync in the monitor OSD.",
+            )
+        )
+
+    if rep.vrr_capable == 1:
+        findings.append(("ok", "Kernel DRM reports vrr_capable=1."))
+    elif rep.vrr_capable == 0:
+        findings.append(("error", "Kernel DRM reports vrr_capable=0 (compositor will show incapable)."))
+
+    if rep.vrr_range_min is not None and rep.vrr_range_max is not None:
+        if rep.vrr_range_max > rep.vrr_range_min:
+            findings.append(("ok", f"Kernel debugfs vrr_range: {rep.vrr_range_min}-{rep.vrr_range_max} Hz."))
+        else:
+            findings.append(("error", f"Kernel debugfs vrr_range: {rep.vrr_range_min}-{rep.vrr_range_max} Hz."))
+
+    if rep.kde_vrr_policy == "Never":
+        findings.append(
+            (
+                "warn",
+                "KDE Plasma Adaptive Sync policy is set to 'Never'. "
+                "Switch it to 'Automatic' or 'Always' in System Settings after vrr_capable=1.",
+            )
+        )
+    elif rep.kde_vrr_policy:
+        findings.append(("ok", f"KDE Plasma Adaptive Sync policy: {rep.kde_vrr_policy}."))
+
+    return findings
+
+
+def scan_connectors() -> list[ConnectorReport]:
+    """Scan all connected DRM display connectors read-only (no root required)."""
+    drm_root = Path("/sys/class/drm")
+    reports: list[ConnectorReport] = []
+    if not drm_root.is_dir():
+        return reports
+
+    for entry in sorted(drm_root.iterdir()):
+        if not re.match(r"^card\d+-.+", entry.name):
+            continue
+        if _read_text(entry / "status") != "connected":
+            continue
+
+        card, short_name = entry.name.split("-", 1)
+        cid_text = _read_text(entry / "connector_id")
+        connector_id = int(cid_text) if cid_text.isdigit() else None
+        enabled = _read_text(entry / "enabled") or "unknown"
+        modes_raw = _read_text(entry / "modes").splitlines()
+        modes_sample = list(dict.fromkeys(modes_raw))[:6]
+
+        props = _query_drm_connector_props(card, connector_id) if connector_id is not None else {}
+        vrr_capable = props.get("vrr_capable")
+        max_bpc = props.get("max bpc")
+        colorspace = props.get("Colorspace")
+        subconnector = props.get("subconnector")
+        hdr_active = bool(props.get("HDR_OUTPUT_METADATA", 0))
+
+        edid_path = entry / "edid"
+        edid_analysis: Optional[EdidAnalysis] = None
+        if edid_path.is_file():
+            try:
+                raw_edid = edid_path.read_bytes()
+                if raw_edid:
+                    edid_analysis = analyze_edid(raw_edid)
+            except (OSError, ValueError):
+                edid_analysis = None
+
+        kde_policy = None
+        if edid_analysis:
+            kde_policy = _read_kde_vrr_policy(
+                short_name, edid_analysis.manufacturer, edid_analysis.product_code
+            )
+
+        rep = ConnectorReport(
+            card=card,
+            connector=entry.name,
+            short_name=short_name,
+            connector_id=connector_id,
+            enabled=enabled,
+            modes_sample=modes_sample,
+            vrr_capable=int(vrr_capable) if isinstance(vrr_capable, int) else None,
+            max_bpc=int(max_bpc) if isinstance(max_bpc, int) else None,
+            colorspace=str(colorspace) if colorspace is not None else None,
+            subconnector=str(subconnector) if subconnector is not None else None,
+            hdr_metadata_active=hdr_active,
+            vrr_range_min=None,
+            vrr_range_max=None,
+            dpcd_rev=None,
+            dpcd_max_downspread=None,
+            dpcd_ignore_msa=None,
+            dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=kde_policy,
+            edid=edid_analysis,
+            edid_path=str(edid_path),
+            dp_aux_path=_find_dp_aux_device(entry),
+            findings=[],
+        )
+        rep.findings = _build_findings(rep)
+        reports.append(rep)
+
+    return reports
+
+
+def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> None:
+    """Attach optional elevated debugfs/DPCD probe results to a ConnectorReport."""
+    if "vrr_range_min" in probe_json and "vrr_range_max" in probe_json:
+        rep.vrr_range_min = probe_json["vrr_range_min"]
+        rep.vrr_range_max = probe_json["vrr_range_max"]
+    if "dpcd_rev" in probe_json:
+        rep.dpcd_rev = probe_json["dpcd_rev"]
+    if "dpcd_max_downspread" in probe_json:
+        val = probe_json["dpcd_max_downspread"]
+        rep.dpcd_max_downspread = val
+        rep.dpcd_ignore_msa = bool(val & 0x40)
+    if "dpcd_ext_max_downspread" in probe_json:
+        val = probe_json["dpcd_ext_max_downspread"]
+        rep.dpcd_ext_ignore_msa = bool(val & 0x40)
+    rep.findings = _build_findings(rep)
+
+
+def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorReport]) -> str:
+    """Generate a PII-free markdown report safe to paste into public GitHub issues.
+
+    Explicitly omits usernames, hostnames, home paths, monitor serial numbers,
+    display UUIDs, PCI slot IDs, raw cmdline values, and raw EDID bytes.
+    """
+    lines = [
+        "## vrr-doctor Diagnostic Report (Sanitized)",
+        "",
+        "### System",
+        f"- **OS:** {_md_safe(sys_info.os_pretty)}",
+        f"- **Kernel:** `{_md_safe(sys_info.kernel_release)}`",
+        f"- **OSTree / Immutable:** {'yes' if sys_info.is_ostree else 'no'}",
+    ]
+    if sys_info.is_ostree:
+        lines.append(f"- **Initramfs regenerate:** {'yes' if sys_info.initramfs_regenerate else 'no'}")
+    lines.extend(
+        [
+            f"- **Session:** `{_md_safe(sys_info.session_type)}` / `{_md_safe(sys_info.desktop)}`",
+            f"- **GPU:** {', '.join(_md_safe(g) for g in sys_info.gpu_summary) if sys_info.gpu_summary else 'unknown'}",
+        ]
+    )
+    for issue in sys_info.cmdline_issues:
+        lines.append(f"- **Cmdline note:** {_md_safe(issue)}")
+
+    for rep in connectors:
+        lines.extend(
+            [
+                "",
+                f"### Connector: `{_md_safe(rep.short_name)}`",
+                f"- **Subconnector:** `{_md_safe(rep.subconnector or 'unknown')}`",
+                f"- **DRM `vrr_capable`:** `{rep.vrr_capable}`",
+                f"- **Color / HDR:** `max_bpc={rep.max_bpc}`, `colorspace={_md_safe(rep.colorspace or 'unknown')}`, `hdr_meta={rep.hdr_metadata_active}`",
+            ]
+        )
+        if rep.vrr_range_min is not None and rep.vrr_range_max is not None:
+            lines.append(f"- **Debugfs `vrr_range`:** `{rep.vrr_range_min}-{rep.vrr_range_max} Hz`")
+        if rep.dpcd_max_downspread is not None:
+            lines.append(
+                f"- **DPCD `0x00007`:** `0x{rep.dpcd_max_downspread:02x}` "
+                f"(`IGNORE_MSA_TIMING_PARAM={rep.dpcd_ignore_msa}`)"
+            )
+        if rep.kde_vrr_policy is not None:
+            lines.append(f"- **KDE `vrrPolicy`:** `{_md_safe(rep.kde_vrr_policy)}`")
+        if rep.edid:
+            e = rep.edid
+            lines.append(
+                f"- **Monitor:** `{_md_safe(e.manufacturer)}` `{_md_safe(e.model_name)}` "
+                f"(EDID `1.{e.revision}`, {e.size} bytes, checksums_ok={e.checksums_ok}, "
+                f"continuous_freq={e.continuous_freq})"
+            )
+            if e.range_desc:
+                rd = e.range_desc
+                fname = EDID_RANGE_FLAG_NAMES.get(rd.flags, f"0x{rd.flags:02x}")
+                lines.append(
+                    f"- **Range descriptor (`0xFD`):** `{rd.min_vfreq}-{rd.max_vfreq} Hz V`, "
+                    f"`{rd.min_hfreq_khz}-{rd.max_hfreq_khz} kHz H`, "
+                    f"`max_pclk={rd.max_pclk_mhz} MHz`, `flags={fname}`"
+                )
+            lines.append(
+                f"- **AMD VSDB:** `{e.has_amd_vsdb}` | **DisplayID VRR (0x25):** `{e.has_displayid_vrr_block}`"
+            )
+            lines.append(f"- **Auto-patchable (`range->flags`):** `{e.patchable_range_flag}`")
+
+        lines.append("- **Findings:**")
+        for level, msg in rep.findings:
+            lines.append(f"  - [{level.upper()}] {msg}")
+
+    return "\n".join(lines) + "\n"
