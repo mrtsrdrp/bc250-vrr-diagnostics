@@ -33,12 +33,22 @@ class TestUpdater(unittest.TestCase):
             handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "https://evil.example/x")
 
     def test_up_to_date_from_release(self) -> None:
-        with patch.object(updater, "_fetch_text", return_value='{"tag_name": "v0.2.0"}'):
+        with patch.object(updater, "_fetch_text", return_value='{"tag_name": "v0.2.0", "body": "- Fix A\\r\\n- Fix B"}'):
             res = updater.check_for_updates("0.2.0")
         self.assertFalse(res.update_available)
         self.assertEqual(res.source, "release")
         self.assertEqual(res.target_ref, "v0.2.0")
+        self.assertEqual(res.release_notes, "- Fix A\n- Fix B")
         self.assertIn("v0.2.0 is the latest version", res.message)
+
+    def test_release_notes_truncated(self) -> None:
+        long_body = "x" * (updater._MAX_NOTES_CHARS + 500)
+        payload = '{"tag_name": "v0.3.0", "body": "' + long_body + '"}'
+        with patch.object(updater, "_fetch_text", return_value=payload):
+            res = updater.check_for_updates("0.2.0")
+        self.assertTrue(res.update_available)
+        self.assertTrue(res.release_notes.endswith("(truncated)"))
+        self.assertLessEqual(len(res.release_notes), updater._MAX_NOTES_CHARS + 20)
 
     def test_non_dict_json_falls_back_to_main(self) -> None:
         def fake_fetch(url: str, timeout: int = 10) -> str:

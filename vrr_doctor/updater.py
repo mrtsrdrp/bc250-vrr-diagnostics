@@ -31,6 +31,9 @@ _SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)\Z", re.ASCII)
 _INIT_VER_RE = re.compile(r'^__version__\s*=\s*(["\'])([0-9]+\.[0-9]+\.[0-9]+)\1\s*$', re.MULTILINE | re.ASCII)
 
 
+_MAX_NOTES_CHARS = 2000
+
+
 @dataclasses.dataclass
 class UpdateCheckResult:
     current_version: str
@@ -39,6 +42,7 @@ class UpdateCheckResult:
     source: str  # "release" or "main"
     target_ref: str  # tag (e.g. "v0.3.0") for release, or "main"
     message: str
+    release_notes: str = ""
 
 
 def parse_semver(text: str) -> Optional[tuple[int, int, int]]:
@@ -93,6 +97,7 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
     latest_ver: Optional[str] = None
     source = "release"
     target_ref = "main"
+    release_notes = ""
 
     # 1. Try latest formal GitHub Release
     try:
@@ -102,6 +107,12 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
             if parse_semver(tag) is not None:
                 latest_ver = tag.lstrip("v")
                 target_ref = tag
+                raw_body = payload.get("body")
+                if isinstance(raw_body, str) and raw_body.strip():
+                    cleaned = raw_body.replace("\r\n", "\n").strip()
+                    if len(cleaned) > _MAX_NOTES_CHARS:
+                        cleaned = cleaned[:_MAX_NOTES_CHARS].rstrip() + "\n… (truncated)"
+                    release_notes = cleaned
     except urllib.error.HTTPError as exc:
         try:
             exc.close()
@@ -139,6 +150,7 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
         source=source,
         target_ref=target_ref,
         message=msg,
+        release_notes=release_notes,
     )
 
 

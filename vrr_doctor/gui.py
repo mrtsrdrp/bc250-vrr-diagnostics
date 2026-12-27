@@ -309,12 +309,14 @@ def _show_plain_warning(parent: QWidget, title: str, text: str, critical: bool =
     box.exec()
 
 
-def _ask_plain_question(parent: QWidget, title: str, text: str) -> bool:
+def _ask_plain_question(parent: QWidget, title: str, text: str, detailed_text: str = "") -> bool:
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Icon.Question)
     box.setWindowTitle(title)
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(text)
+    if detailed_text:
+        box.setDetailedText(detailed_text)
     box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
     box.setDefaultButton(QMessageBox.StandardButton.No)
     return box.exec() == QMessageBox.StandardButton.Yes
@@ -618,13 +620,23 @@ class VrrDoctorWindow(QMainWindow):
             self.btn_update.setEnabled(True)
             return
 
+        notes_inline = ""
+        details = ""
+        if result.release_notes:
+            if len(result.release_notes) <= 800:
+                notes_inline = f"\n\nRelease notes:\n{result.release_notes}"
+            else:
+                notes_inline = "\n\nRelease notes are available via 'Show Details…' below."
+                details = result.release_notes
+
         if not _ask_plain_question(
             self,
             "Update Available",
-            f"{result.message}\n\n"
+            f"{result.message}{notes_inline}\n\n"
             f"Target ref: {result.target_ref}\n"
             "This clones from GitHub into a temporary directory "
             "and runs user-space install.sh (no sudo, backups and /etc/firmware/edid/ untouched).",
+            detailed_text=details,
         ):
             self.statusBar().showMessage(f"Update skipped (v{result.latest_version} available).")
             self.btn_update.setEnabled(True)
