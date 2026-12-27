@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+  echo "Error: install.sh is user-space only; do not run it as root/sudo." >&2
+  exit 1
+fi
+
 has_ctrl_or_nl() {
   local LC_ALL=C
   local s="$1"
@@ -168,7 +173,7 @@ if [[ -n "${XDG_CACHE_HOME:-}" && "$XDG_CACHE_HOME" == /* ]] && ! has_ctrl_or_nl
 else
   CACHE_HOME="$HOME/.cache"
 fi
-if [[ -f "$CACHE_HOME/icon-cache.kcache" && ! -L "$CACHE_HOME/icon-cache.kcache" ]]; then
+if [[ ! -L "$CACHE_HOME" && -f "$CACHE_HOME/icon-cache.kcache" && ! -L "$CACHE_HOME/icon-cache.kcache" ]]; then
   rm -f "$CACHE_HOME/icon-cache.kcache" || true
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then

@@ -65,7 +65,11 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "check-update":
-        res = check_for_updates()
+        try:
+            res = check_for_updates()
+        except Exception as exc:
+            print(f"Update check failed: {exc}", file=sys.stderr)
+            return 1
         print(res.message)
         return 0
 

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import unittest
+import urllib.error
+import urllib.request
 from unittest.mock import patch
 
 from vrr_doctor import updater
@@ -13,21 +16,42 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(updater.parse_semver("0.2.0"), (0, 2, 0))
         self.assertEqual(updater.parse_semver("v1.10.3"), (1, 10, 3))
         self.assertIsNone(updater.parse_semver("not-a-version"))
+        self.assertIsNone(updater.parse_semver("0.2.0;rm"))
 
-    def test_refuses_non_https_url(self) -> None:
+    def test_refuses_non_https_and_disallowed_hosts(self) -> None:
         with self.assertRaises(ValueError):
-            updater._fetch_text("http://example.com/version")
+            updater._fetch_text("http://api.github.com/repos/mrtsrdrp/bc250-vrr-diagnostics/releases/latest")
+        with self.assertRaises(ValueError):
+            updater._fetch_text("https://evil.example/version")
+
+    def test_redirect_handler_rejects_downgrade(self) -> None:
+        handler = updater._HttpsOnlyRedirectHandler()
+        req = urllib.request.Request(updater.LATEST_RELEASE_URL)
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "http://api.github.com/x")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "https://evil.example/x")
 
     def test_up_to_date_from_release(self) -> None:
         with patch.object(updater, "_fetch_text", return_value='{"tag_name": "v0.2.0"}'):
             res = updater.check_for_updates("0.2.0")
         self.assertFalse(res.update_available)
         self.assertEqual(res.source, "release")
+        self.assertEqual(res.target_ref, "v0.2.0")
         self.assertIn("v0.2.0 is the latest version", res.message)
 
-    def test_update_available_fallback_main(self) -> None:
-        import urllib.error
+    def test_non_dict_json_falls_back_to_main(self) -> None:
+        def fake_fetch(url: str, timeout: int = 10) -> str:
+            if "releases/latest" in url:
+                return "[]"
+            return '__version__ = "0.2.0"\n'
 
+        with patch.object(updater, "_fetch_text", side_effect=fake_fetch):
+            res = updater.check_for_updates("0.2.0")
+        self.assertFalse(res.update_available)
+        self.assertEqual(res.source, "main")
+
+    def test_update_available_fallback_main(self) -> None:
         def fake_fetch(url: str, timeout: int = 10) -> str:
             if "releases/latest" in url:
                 raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
@@ -37,9 +61,18 @@ class TestUpdater(unittest.TestCase):
             res = updater.check_for_updates("0.2.0")
         self.assertTrue(res.update_available)
         self.assertEqual(res.source, "main")
+        self.assertEqual(res.target_ref, "main")
         self.assertIn("v0.2.0", res.message)
         self.assertIn("v0.3.1", res.message)
         self.assertIn("Would you like to start?", res.message)
+
+    def test_refuses_update_as_root_and_bad_ref(self) -> None:
+        with patch.object(updater.os, "geteuid", return_value=0):
+            with self.assertRaises(RuntimeError):
+                updater.perform_user_space_update("main")
+        with patch.object(updater.os, "geteuid", return_value=1000):
+            with self.assertRaises(ValueError):
+                updater.perform_user_space_update("bad;ref")
 
 
 if __name__ == "__main__":

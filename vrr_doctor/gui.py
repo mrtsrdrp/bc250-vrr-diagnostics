@@ -134,13 +134,12 @@ def _find_app_icon() -> QIcon:
     candidates = [
         here / "assets" / "vrr-doctor.svg",
         Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "bc250-vrr-diagnostics.png",
-        Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "vrr-doctor.png",
         Path.home() / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "bc250-vrr-diagnostics.svg",
     ]
     for p in candidates:
         if p.is_file():
             return QIcon(str(p))
-    return QIcon.fromTheme("vrr-doctor")
+    return QIcon.fromTheme("bc250-vrr-diagnostics")
 
 
 def _make_stat_tile(title: str, value: str) -> QFrame:
@@ -459,6 +458,7 @@ class VrrDoctorWindow(QMainWindow):
         self.statusBar().showMessage("Copied sanitized report to clipboard (no serials/paths/usernames).")
 
     def check_updates(self) -> None:
+        self.btn_update.setEnabled(False)
         self.statusBar().showMessage("Checking GitHub for updates (manual request)...")
         QApplication.processEvents()
         try:
@@ -466,28 +466,34 @@ class VrrDoctorWindow(QMainWindow):
         except Exception as exc:
             self.statusBar().showMessage("Update check failed.")
             QMessageBox.warning(self, "Update Check Failed", _format_exc(exc))
+            self.btn_update.setEnabled(True)
             return
 
         if not result.update_available:
             self.statusBar().showMessage(result.message)
             QMessageBox.information(self, "Up to Date", result.message)
+            self.btn_update.setEnabled(True)
             return
 
         confirm = QMessageBox.question(
             self,
             "Update Available",
             f"{result.message}\n\n"
-            "This clones the latest main branch from GitHub into a temporary directory "
+            f"Target ref: {result.target_ref}\n"
+            "This clones from GitHub into a temporary directory "
             "and runs user-space install.sh (no sudo, backups and /etc/firmware/edid/ untouched).",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if confirm != QMessageBox.StandardButton.Yes:
             self.statusBar().showMessage(f"Update skipped (v{result.latest_version} available).")
+            self.btn_update.setEnabled(True)
             return
 
         try:
             self.statusBar().showMessage("Downloading and installing update...")
             QApplication.processEvents()
-            output = perform_user_space_update()
+            output = perform_user_space_update(target_ref=result.target_ref)
             self.statusBar().showMessage(
                 f"Updated to v{result.latest_version}. Restart the app to load the new version."
             )
@@ -499,6 +505,8 @@ class VrrDoctorWindow(QMainWindow):
         except Exception as exc:
             self.statusBar().showMessage("Update failed.")
             QMessageBox.critical(self, "Update Failed", _format_exc(exc))
+        finally:
+            self.btn_update.setEnabled(True)
 
     def deep_probe(self) -> None:
         rep = self._current_connector()

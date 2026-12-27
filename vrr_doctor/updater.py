@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -23,8 +25,10 @@ REPO_CLONE_URL = f"https://github.com/{GITHUB_REPO}.git"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RAW_INIT_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/vrr_doctor/__init__.py"
 
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
-_INIT_VER_RE = re.compile(r'__version__\s*=\s*["\'](\d+\.\d+\.\d+)["\']')
+_ALLOWED_HOSTS = frozenset({"api.github.com", "raw.githubusercontent.com", "github.com"})
+_MAX_RESPONSE_BYTES = 65536
+_SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)\Z", re.ASCII)
+_INIT_VER_RE = re.compile(r'^__version__\s*=\s*(["\'])([0-9]+\.[0-9]+\.[0-9]+)\1\s*$', re.MULTILINE | re.ASCII)
 
 
 @dataclasses.dataclass
@@ -33,6 +37,7 @@ class UpdateCheckResult:
     latest_version: str
     update_available: bool
     source: str  # "release" or "main"
+    target_ref: str  # tag (e.g. "v0.3.0") for release, or "main"
     message: str
 
 
@@ -43,18 +48,39 @@ def parse_semver(text: str) -> Optional[tuple[int, int, int]]:
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
-def _fetch_text(url: str, timeout: int = 10) -> str:
-    if not url.startswith("https://"):
+def _validate_url(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
         raise ValueError(f"Refusing non-HTTPS URL: {url}")
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": f"bc250-vrr-diagnostics/{__version__}",
-            "Accept": "application/vnd.github+json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read(65536)
+    if parsed.hostname not in _ALLOWED_HOSTS:
+        raise ValueError(f"Refusing disallowed host: {parsed.hostname!r}")
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_url(newurl)
+        # Bound drain of redirect body
+        try:
+            fp.read(4096)
+        except OSError:
+            pass
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_text(url: str, timeout: int = 10) -> str:
+    _validate_url(url)
+    host = urllib.parse.urlsplit(url).hostname
+    headers = {"User-Agent": f"bc250-vrr-diagnostics/{__version__}"}
+    if host == "api.github.com":
+        headers["Accept"] = "application/vnd.github+json"
+
+    req = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
+        _validate_url(resp.geturl())
+        data = resp.read(_MAX_RESPONSE_BYTES + 1)
+    if len(data) > _MAX_RESPONSE_BYTES:
+        raise RuntimeError("Remote response exceeded 64 KiB safety limit.")
     return data.decode("utf-8", errors="replace")
 
 
@@ -66,27 +92,35 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
 
     latest_ver: Optional[str] = None
     source = "release"
+    target_ref = "main"
 
     # 1. Try latest formal GitHub Release
     try:
         payload = json.loads(_fetch_text(LATEST_RELEASE_URL, timeout=timeout))
-        tag = str(payload.get("tag_name", "")).strip()
-        if parse_semver(tag) is not None:
-            latest_ver = tag.lstrip("v")
+        if isinstance(payload, dict):
+            tag = str(payload.get("tag_name", "")).strip()
+            if parse_semver(tag) is not None:
+                latest_ver = tag.lstrip("v")
+                target_ref = tag
     except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
         if exc.code != 404:
             raise RuntimeError(f"GitHub API returned HTTP {exc.code}.") from exc
-    except (json.JSONDecodeError, KeyError):
+    except json.JSONDecodeError:
         pass
 
     # 2. Fallback to main branch __version__ if no release tag exists yet
     if latest_ver is None:
         source = "main"
+        target_ref = "main"
         init_txt = _fetch_text(RAW_INIT_URL, timeout=timeout)
         m = _INIT_VER_RE.search(init_txt)
         if not m:
             raise RuntimeError("Could not parse version from GitHub main branch.")
-        latest_ver = m.group(1)
+        latest_ver = m.group(2)
 
     latest_tuple = parse_semver(latest_ver)
     if latest_tuple is None:
@@ -103,12 +137,18 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
         latest_version=latest_ver,
         update_available=available,
         source=source,
+        target_ref=target_ref,
         message=msg,
     )
 
 
-def perform_user_space_update(timeout: int = 120) -> str:
-    """Clone latest main from GitHub into a temp dir and run user-space install.sh (no sudo)."""
+def perform_user_space_update(target_ref: str = "main", timeout: int = 120) -> str:
+    """Clone latest verified ref from GitHub into a temp dir and run user-space install.sh."""
+    if os.geteuid() == 0:
+        raise RuntimeError("Refusing to run user-space update as root.")
+    if target_ref != "main" and parse_semver(target_ref) is None:
+        raise ValueError(f"Invalid target ref: {target_ref!r}")
+
     git_exe = shutil.which("git")
     if not git_exe:
         raise RuntimeError("git is required to apply updates.")
@@ -116,14 +156,33 @@ def perform_user_space_update(timeout: int = 120) -> str:
     if not bash_exe:
         raise RuntimeError("bash is required to run install.sh.")
 
+    env = os.environ.copy()
+    env["GIT_ALLOW_PROTOCOL"] = "https"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
     with tempfile.TemporaryDirectory(prefix="bc250-vrr-update-") as td:
         clone_dir = Path(td) / "repo"
         subprocess.run(
-            [git_exe, "clone", "--depth", "1", "--single-branch", "--branch", "main", REPO_CLONE_URL, str(clone_dir)],
+            [
+                git_exe,
+                "-c", "protocol.file.allow=never",
+                "-c", "protocol.ext.allow=never",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "core.fsmonitor=false",
+                "-c", "credential.helper=",
+                "clone",
+                "--depth", "1",
+                "--single-branch",
+                "--branch", target_ref,
+                "--",
+                REPO_CLONE_URL,
+                str(clone_dir),
+            ],
             check=True,
             text=True,
             capture_output=True,
             timeout=timeout,
+            env=env,
         )
         installer = clone_dir / "install.sh"
         if not installer.is_file() or installer.is_symlink():
