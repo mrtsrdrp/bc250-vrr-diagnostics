@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+  echo "Error: uninstall.sh is user-space only; do not run it as root/sudo." >&2
+  exit 1
+fi
+
 has_ctrl_or_nl() {
   local LC_ALL=C
   local s="$1"

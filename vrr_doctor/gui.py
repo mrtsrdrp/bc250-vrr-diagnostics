@@ -623,7 +623,7 @@ class VrrDoctorWindow(QMainWindow):
         notes_inline = ""
         details = ""
         if result.release_notes:
-            if len(result.release_notes) <= 800:
+            if len(result.release_notes) <= 800 and len(result.release_notes.splitlines()) <= 12:
                 notes_inline = f"\n\nRelease notes:\n{result.release_notes}"
             else:
                 notes_inline = "\n\nRelease notes are available via 'Show Details…' below."

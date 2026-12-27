@@ -40,7 +40,7 @@ def _select_connector(name: str | None):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="vrr-doctor",
+        prog="vrr-doctor-cli",
         description="Read-only FreeSync/VRR diagnostics and safe EDID range->flags patcher.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             f"to {rep.short_name}. Screen may blink briefly."
         )
         apply_runtime_test(rep, patched_path, use_pkexec=False)
-        print("Done. Reboot or run `vrr-doctor revert-test` to restore native EDID.")
+        print("Done. Reboot or run `vrr-doctor-cli revert-test` to restore native EDID.")
         return 0
 
     if args.command == "revert-test":
@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         plan = build_bazzite_install_plan(sys_info, rep, preview_path)
         print(f"Supported auto-install: {plan['supported']}")
         print(f"Note: {plan['reason']}\n")
-        print("Install commands (run `vrr-doctor patch` first to generate the patched file):")
+        print("Install commands (run `vrr-doctor-cli patch` first to generate the patched file):")
         for line in plan["install_commands"]:
             print(f"  {line}")
         print("\nRevert commands:")

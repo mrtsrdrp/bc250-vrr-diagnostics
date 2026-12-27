@@ -14,9 +14,9 @@ from typing import Any, Optional
 
 from .core import ConnectorReport, SystemInfo, patch_edid_range_flag
 
-_CARD_RE = re.compile(r"^card(\d+)$")
-_CONN_RE = re.compile(r"^[A-Za-z0-9]+-[A-Za-z0-9-]+$")
-_AUX_RE = re.compile(r"^/dev/drm_dp_aux\d+$")
+_CARD_RE = re.compile(r"^card([0-9]+)\Z")
+_CONN_RE = re.compile(r"^[A-Za-z0-9]+-[A-Za-z0-9-]+\Z")
+_AUX_RE = re.compile(r"^/dev/drm_dp_aux[0-9]+\Z")
 _SAFE_STEM_RE = re.compile(r"[^a-z0-9]+")
 
 STATE_ROOT = Path.home() / ".local" / "state" / "vrr-doctor"
@@ -148,7 +148,7 @@ def run_privileged_probe(rep: ConnectorReport, use_pkexec: bool = False) -> dict
         "        pass\n"
         "print(json.dumps(res))\n"
     )
-    cmd = [runner, _python_exe(), "-c", probe_code, card_num, short_name, aux_path or ""]
+    cmd = [runner, _python_exe(), "-I", "-c", probe_code, card_num, short_name, aux_path or ""]
     proc = subprocess.run(cmd, text=True, capture_output=True, check=True, timeout=300)
     return json.loads(proc.stdout.strip() or "{}")
 
@@ -163,6 +163,8 @@ def prepare_patch_bundle(rep: ConnectorReport) -> tuple[Path, Path, Path, dict[s
     patched, meta = patch_edid_range_flag(raw)
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    if STATE_ROOT.is_symlink():
+        raise RuntimeError(f"Refusing to use symlink state directory: {STATE_ROOT}")
     STATE_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(STATE_ROOT, 0o700)
     bundle_dir = STATE_ROOT / f"{stamp}-{rep.short_name}"
@@ -209,7 +211,7 @@ def apply_runtime_test(rep: ConnectorReport, patched_path: Path, use_pkexec: boo
         "time.sleep(1.5)\n"
     )
     subprocess.run(
-        [runner, _python_exe(), "-c", helper, card_num, short_name, str(patched_path)],
+        [runner, _python_exe(), "-I", "-c", helper, card_num, short_name, str(patched_path)],
         check=True,
         text=True,
         capture_output=True,
@@ -231,7 +233,7 @@ def revert_runtime_test(rep: ConnectorReport, use_pkexec: bool = False) -> None:
         "time.sleep(1.5)\n"
     )
     subprocess.run(
-        [runner, _python_exe(), "-c", helper, card_num, short_name],
+        [runner, _python_exe(), "-I", "-c", helper, card_num, short_name],
         check=True,
         text=True,
         capture_output=True,
@@ -306,11 +308,10 @@ def apply_bazzite_persistent(
     # Record exact revert commands privately before changing anything
     revert_script = bundle_dir / "revert_persistent.sh"
     revert_content = "#!/usr/bin/env bash\nset -euo pipefail\n" + "\n".join(plan["revert_commands"]) + "\n"
-    if revert_script.exists():
-        os.chmod(revert_script, 0o700)
-        revert_script.write_text(revert_content, encoding="utf-8")
-    else:
-        _write_private_file(revert_script, revert_content.encode("utf-8"), 0o700)
+    rfd = os.open(str(revert_script), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o700)
+    with os.fdopen(rfd, "wb") as rf:
+        rf.write(revert_content.encode("utf-8"))
+    os.chmod(revert_script, 0o700)
 
     helper = (
         _ROOT_READ_VALIDATE_EDID
@@ -355,13 +356,14 @@ def apply_bazzite_persistent(
         "    print(f'initramfs check warning: {exc}')\n"
     )
     proc = subprocess.run(
-        [runner, _python_exe(), "-c", helper, str(patched_path), dst, dracut_conf, karg_fw, karg_edid],
+        [runner, _python_exe(), "-I", "-c", helper, str(patched_path), dst, dracut_conf, karg_fw, karg_edid],
         text=True,
         capture_output=True,
         check=True,
         timeout=300,
     )
-    with (bundle_dir / "journal.md").open("a", encoding="utf-8") as jf:
+    jfd = os.open(str(bundle_dir / "journal.md"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(jfd, "a", encoding="utf-8") as jf:
         jf.write(
             "\n".join(
                 [

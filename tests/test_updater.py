@@ -48,7 +48,29 @@ class TestUpdater(unittest.TestCase):
             res = updater.check_for_updates("0.2.0")
         self.assertTrue(res.update_available)
         self.assertTrue(res.release_notes.endswith("(truncated)"))
-        self.assertLessEqual(len(res.release_notes), updater._MAX_NOTES_CHARS + 20)
+        self.assertLessEqual(len(res.release_notes), updater._MAX_NOTES_CHARS)
+
+    def test_release_notes_sanitized(self) -> None:
+        dirty = "Line1\rLine2\x00Null\x1b[31mRed\x1b[0m\u202eBidi\x07Bell"
+        cleaned = updater._sanitize_release_notes(dirty)
+        self.assertNotIn("\r", cleaned)
+        self.assertNotIn("\x00", cleaned)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\u202e", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertEqual(cleaned, "Line1\nLine2NullRedBidiBell")
+
+    def test_non_string_body_and_http_500(self) -> None:
+        with patch.object(updater, "_fetch_text", return_value='{"tag_name": "v0.3.0", "body": null}'):
+            res = updater.check_for_updates("0.2.0")
+        self.assertEqual(res.release_notes, "")
+        with patch.object(
+            updater,
+            "_fetch_text",
+            side_effect=urllib.error.HTTPError(updater.LATEST_RELEASE_URL, 500, "Server Error", {}, None),
+        ):
+            with self.assertRaises(RuntimeError):
+                updater.check_for_updates("0.2.0")
 
     def test_non_dict_json_falls_back_to_main(self) -> None:
         def fake_fetch(url: str, timeout: int = 10) -> str:

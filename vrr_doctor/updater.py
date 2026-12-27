@@ -32,6 +32,38 @@ _INIT_VER_RE = re.compile(r'^__version__\s*=\s*(["\'])([0-9]+\.[0-9]+\.[0-9]+)\1
 
 
 _MAX_NOTES_CHARS = 2000
+_TRUNC_SUFFIX = "\n… (truncated)"
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BIDI_CHARS = frozenset(
+    {
+        "\u061c",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+    }
+)
+
+
+def _sanitize_release_notes(raw_body: str) -> str:
+    text = raw_body.replace("\r\n", "\n").replace("\r", "\n")
+    text = _ANSI_RE.sub("", text)
+    cleaned = "".join(
+        ch
+        for ch in text
+        if ch not in _BIDI_CHARS and (ch in ("\n", "\t") or (ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F)))
+    ).strip()
+    if len(cleaned) > _MAX_NOTES_CHARS:
+        keep = _MAX_NOTES_CHARS - len(_TRUNC_SUFFIX)
+        cleaned = cleaned[:keep].rstrip() + _TRUNC_SUFFIX
+    return cleaned
 
 
 @dataclasses.dataclass
@@ -109,10 +141,7 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
                 target_ref = tag
                 raw_body = payload.get("body")
                 if isinstance(raw_body, str) and raw_body.strip():
-                    cleaned = raw_body.replace("\r\n", "\n").strip()
-                    if len(cleaned) > _MAX_NOTES_CHARS:
-                        cleaned = cleaned[:_MAX_NOTES_CHARS].rstrip() + "\n… (truncated)"
-                    release_notes = cleaned
+                    release_notes = _sanitize_release_notes(raw_body)
     except urllib.error.HTTPError as exc:
         try:
             exc.close()
