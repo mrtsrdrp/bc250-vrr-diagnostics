@@ -197,15 +197,18 @@ _INFO_TEXTS = {
 
 def _is_auth_cancelled(exc: Exception) -> bool:
     if isinstance(exc, subprocess.CalledProcessError):
-        stderr = (exc.stderr or "").lower()
         if exc.returncode == 126:
             return True
-        if any(tok in stderr for tok in ("dismissed", "cancelled", "canceled", "user did not")):
-            return True
+        if exc.returncode == 127:
+            stderr = (exc.stderr or "").lower()
+            if any(tok in stderr for tok in ("dismissed", "cancelled", "canceled", "user did not")):
+                return True
     return False
 
 
 def _format_exc(exc: Exception) -> str:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"Command timed out after {exc.timeout} seconds. No further action was taken."
     if isinstance(exc, subprocess.CalledProcessError):
         stderr = (exc.stderr or "").strip()
         if _is_auth_cancelled(exc):
@@ -300,6 +303,17 @@ def _show_plain_warning(parent: QWidget, title: str, text: str, critical: bool =
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(text)
     box.exec()
+
+
+def _ask_plain_question(parent: QWidget, title: str, text: str) -> bool:
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    box.setDefaultButton(QMessageBox.StandardButton.No)
+    return box.exec() == QMessageBox.StandardButton.Yes
 
 
 def _with_info(btn: QPushButton, parent: QWidget, info_key: str) -> QWidget:
@@ -600,17 +614,14 @@ class VrrDoctorWindow(QMainWindow):
             self.btn_update.setEnabled(True)
             return
 
-        confirm = QMessageBox.question(
+        if not _ask_plain_question(
             self,
             "Update Available",
             f"{result.message}\n\n"
             f"Target ref: {result.target_ref}\n"
             "This clones from GitHub into a temporary directory "
             "and runs user-space install.sh (no sudo, backups and /etc/firmware/edid/ untouched).",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
+        ):
             self.statusBar().showMessage(f"Update skipped (v{result.latest_version} available).")
             self.btn_update.setEnabled(True)
             return
@@ -659,7 +670,7 @@ class VrrDoctorWindow(QMainWindow):
             _show_plain_warning(self, "Patch Validation Failed", _format_exc(exc), critical=True)
             return
 
-        confirm = QMessageBox.question(
+        if not _ask_plain_question(
             self,
             "Confirm RAM-Only Test",
             "This saves a private backup + patched EDID under ~/.local/state/vrr-doctor/ "
@@ -670,10 +681,7 @@ class VrrDoctorWindow(QMainWindow):
             "Nothing is saved to boot/firmware. Your screen will blink once.\n"
             "If anything goes wrong, rebooting restores stock state immediately.\n\n"
             "Proceed?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
+        ):
             return
 
         try:
@@ -737,14 +745,7 @@ class VrrDoctorWindow(QMainWindow):
             "A revert script will be saved in your private backup folder.\n\n"
             "Apply these persistent changes now?"
         )
-        confirm = QMessageBox.question(
-            self,
-            "Confirm Persistent Install",
-            preview,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
+        if not _ask_plain_question(self, "Confirm Persistent Install", preview):
             return
 
         try:

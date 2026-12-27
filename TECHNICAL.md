@@ -108,13 +108,13 @@ Or manually:
 
 ```bash
 sudo rm -f /etc/firmware/edid/<name>.bin /etc/dracut.conf.d/vrr-doctor-edid.conf
-sudo rmdir --ignore-fail-on-non-empty /etc/firmware/edid
+sudo rmdir --ignore-fail-on-non-empty /etc/firmware/edid 2>/dev/null || true
 sudo rpm-ostree kargs \
   --delete-if-present=firmware_class.path=/etc/firmware \
   --delete-if-present=drm.edid_firmware=<CONN>:edid/<name>.bin
 ```
 
-On Bazzite you can also select the previous deployment in GRUB or run `sudo rpm-ostree rollback`.
+Reboot afterwards to apply the kernel argument removal. On Bazzite you can also select the previous deployment in GRUB or run `sudo rpm-ostree rollback`.
 
 ---
 

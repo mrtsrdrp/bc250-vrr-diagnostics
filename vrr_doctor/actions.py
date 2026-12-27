@@ -255,7 +255,7 @@ def build_bazzite_install_plan(
     ]
     revert_lines = [
         f"sudo rm -f {shlex.quote(str(dst))} {shlex.quote(str(DRACUT_CONF_PATH))}",
-        f"sudo rmdir --ignore-fail-on-non-empty {shlex.quote(str(ETC_EDID_DIR))}",
+        f"sudo rmdir --ignore-fail-on-non-empty {shlex.quote(str(ETC_EDID_DIR))} 2>/dev/null || true",
         f"sudo rpm-ostree kargs --delete-if-present={shlex.quote(karg_fw)} --delete-if-present={shlex.quote(karg_edid)}",
     ]
 

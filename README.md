@@ -50,7 +50,7 @@ Removes the app, launchers, and icons (leaves any backups and `/etc/firmware/edi
 ~/.local/share/vrr-doctor/uninstall.sh
 ```
 
-To also revert a persistent EDID override, see **[TECHNICAL.md](TECHNICAL.md#reverting-a-persistent-install)**.
+To also revert a persistent EDID override, see **[TECHNICAL.md](TECHNICAL.md#4-reverting-a-persistent-install)**.
 
 ---
 
