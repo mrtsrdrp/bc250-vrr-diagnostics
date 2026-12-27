@@ -7,11 +7,12 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import QProcess, QSize, Qt
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -320,6 +321,93 @@ def _ask_plain_question(parent: QWidget, title: str, text: str, detailed_text: s
     box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
     box.setDefaultButton(QMessageBox.StandardButton.No)
     return box.exec() == QMessageBox.StandardButton.Yes
+
+
+class UpdateCompleteDialog(QDialog):
+    """Polished update-complete dialog with collapsible log and optional restart."""
+
+    def __init__(self, parent: QWidget, version: str, log_output: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Update Complete")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        self.setStyleSheet(_STYLESHEET)
+        self.restart_requested = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 20, 20, 16)
+        lay.setSpacing(14)
+
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        badge = QLabel("✓")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(44, 44)
+        badge.setStyleSheet(
+            "color: #22c55e; background-color: rgba(34, 197, 94, 0.14); "
+            "border: 1.5px solid #22c55e; border-radius: 22px; "
+            "font-size: 22px; font-weight: 700;"
+        )
+        top.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(3)
+        heading = QLabel(f"Updated to v{version}")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        heading.setStyleSheet("font-size: 16px; font-weight: 700;")
+        sub = QLabel(
+            f"{APP_DISPLAY_NAME} has been updated successfully. "
+            "Restart the app to start using the new version."
+        )
+        sub.setTextFormat(Qt.TextFormat.PlainText)
+        sub.setWordWrap(True)
+        sub.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        text_col.addWidget(heading)
+        text_col.addWidget(sub)
+        top.addLayout(text_col, 1)
+        lay.addLayout(top)
+
+        self._details = QPlainTextEdit()
+        self._details.setObjectName("ReportBox")
+        self._details.setReadOnly(True)
+        self._details.setPlainText(log_output)
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        self._details.setFont(mono)
+        self._details.setFixedHeight(130)
+        self._details.setVisible(False)
+        lay.addWidget(self._details)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self._toggle_btn = QPushButton("Show Install Details")
+        self._toggle_btn.setObjectName("SecondaryBtn")
+        self._toggle_btn.clicked.connect(self._toggle_details)
+        btn_row.addWidget(self._toggle_btn)
+
+        btn_row.addStretch(1)
+
+        later_btn = QPushButton("Later")
+        later_btn.setObjectName("SecondaryBtn")
+        later_btn.clicked.connect(self.reject)
+        btn_row.addWidget(later_btn)
+
+        restart_btn = QPushButton("Restart Now")
+        restart_btn.setObjectName("PrimaryBtn")
+        restart_btn.setDefault(True)
+        restart_btn.clicked.connect(self._request_restart)
+        btn_row.addWidget(restart_btn)
+        lay.addLayout(btn_row)
+
+    def _toggle_details(self) -> None:
+        show = not self._details.isVisible()
+        self._details.setVisible(show)
+        self._toggle_btn.setText("Hide Install Details" if show else "Show Install Details")
+        self.adjustSize()
+
+    def _request_restart(self) -> None:
+        self.restart_requested = True
+        self.accept()
 
 
 def _with_info(btn: QPushButton, parent: QWidget, info_key: str) -> QWidget:
@@ -649,11 +737,15 @@ class VrrDoctorWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Updated to v{result.latest_version}. Restart the app to load the new version."
             )
-            _show_plain_info(
-                self,
-                "Update Complete",
-                f"Updated to v{result.latest_version}. Please close and reopen {APP_DISPLAY_NAME}.\n\n{output}",
-            )
+            dlg = UpdateCompleteDialog(self, result.latest_version, output)
+            dlg.exec()
+            if dlg.restart_requested:
+                launcher = Path.home() / ".local" / "bin" / "vrr-doctor"
+                if launcher.is_file() and not launcher.is_symlink():
+                    QProcess.startDetached(str(launcher), [])
+                else:
+                    QProcess.startDetached(sys.executable, ["-m", "vrr_doctor.gui"])
+                QApplication.quit()
         except Exception as exc:
             self.statusBar().showMessage("Update failed.")
             _show_plain_warning(self, "Update Failed", _format_exc(exc), critical=True)
