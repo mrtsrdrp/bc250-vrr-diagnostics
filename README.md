@@ -51,7 +51,7 @@ bundles cleanly into `rpm-ostree`'s initramfs (verifiable with `lsinitrd`) and p
 - `PyQt6` (optional, for GUI; preinstalled on Bazzite KDE)
 - `pkexec` (for GUI privileged actions) or `sudo` (for CLI)
 
-## Quick Install (1 Command, App Menu Icon Included)
+## Quick Install (1 Command)
 
 User-space only — no `sudo` and no `rpm-ostree` changes required:
 
