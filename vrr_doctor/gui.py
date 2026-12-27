@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -278,6 +279,7 @@ class StyledDialog(QDialog):
         self.setModal(True)
         self.setMinimumWidth(min_width)
         self.setStyleSheet(_STYLESHEET)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
         color, glyph, bg = _DIALOG_BADGE.get(kind, _DIALOG_BADGE["info"])
 
@@ -288,6 +290,7 @@ class StyledDialog(QDialog):
         top = QHBoxLayout()
         top.setSpacing(14)
         badge = QLabel(glyph)
+        badge.setTextFormat(Qt.TextFormat.PlainText)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setFixedSize(42, 42)
         badge.setStyleSheet(
@@ -346,26 +349,39 @@ class StyledDialog(QDialog):
         if self._details is not None:
             self._toggle_btn = QPushButton(details_label)
             self._toggle_btn.setObjectName("SecondaryBtn")
+            self._toggle_btn.setAutoDefault(False)
             self._toggle_btn.clicked.connect(self._toggle_details)
             btn_row.addWidget(self._toggle_btn)
 
         btn_row.addStretch(1)
 
+        cancel_btn: Optional[QPushButton] = None
         if cancel_text:
             cancel_btn = QPushButton(cancel_text)
             cancel_btn.setObjectName("SecondaryBtn")
             cancel_btn.clicked.connect(self.reject)
-            if not default_accept:
-                cancel_btn.setDefault(True)
             btn_row.addWidget(cancel_btn)
 
         accept_btn = QPushButton(accept_text)
         accept_btn.setObjectName("PrimaryBtn")
         accept_btn.clicked.connect(self.accept)
-        if default_accept:
-            accept_btn.setDefault(True)
         btn_row.addWidget(accept_btn)
+
+        if cancel_btn is not None and not default_accept:
+            accept_btn.setAutoDefault(False)
+            cancel_btn.setDefault(True)
+            self._default_btn = cancel_btn
+        else:
+            if cancel_btn is not None:
+                cancel_btn.setAutoDefault(False)
+            accept_btn.setDefault(True)
+            self._default_btn = accept_btn
         lay.addLayout(btn_row)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._default_btn is not None:
+            self._default_btn.setFocus()
 
     def _toggle_details(self) -> None:
         if self._details is None or self._toggle_btn is None:
@@ -805,37 +821,49 @@ class VrrDoctorWindow(QMainWindow):
             self.statusBar().showMessage("Downloading and installing update...")
             QApplication.processEvents()
             output = perform_user_space_update(target_ref=result.target_ref)
-            self.statusBar().showMessage(
-                f"Updated to v{result.latest_version}. Restart the app to load the new version."
-            )
-            dlg = StyledDialog(
-                self,
-                window_title="Update Complete",
-                heading=f"Updated to v{result.latest_version}",
-                message=(
-                    f"{APP_DISPLAY_NAME} has been updated successfully. "
-                    "Restart the app to start using the new version."
-                ),
-                kind="success",
-                details_text=output,
-                details_label="Show Install Details",
-                accept_text="Restart Now",
-                cancel_text="Later",
-                default_accept=True,
-                min_width=480,
-            )
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                launcher = Path.home() / ".local" / "bin" / "vrr-doctor"
-                if launcher.is_file() and not launcher.is_symlink():
-                    QProcess.startDetached(str(launcher), [])
-                else:
-                    QProcess.startDetached(sys.executable, ["-m", "vrr_doctor.gui"])
-                QApplication.quit()
         except Exception as exc:
             self.statusBar().showMessage("Update failed.")
             _show_styled_message(self, title="Update Failed", heading="Update Failed", message=_format_exc(exc), kind="error")
+            return
         finally:
             self.btn_update.setEnabled(True)
+
+        self.statusBar().showMessage(
+            f"Updated to v{result.latest_version}. Restart the app to load the new version."
+        )
+        dlg = StyledDialog(
+            self,
+            window_title="Update Complete",
+            heading=f"Updated to v{result.latest_version}",
+            message=(
+                f"{APP_DISPLAY_NAME} has been updated successfully. "
+                "Restart the app to start using the new version."
+            ),
+            kind="success",
+            details_text=output,
+            details_label="Show Install Details",
+            accept_text="Restart Now",
+            cancel_text="Later",
+            default_accept=True,
+            min_width=480,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            launcher = Path.home() / ".local" / "bin" / "vrr-doctor"
+            ok = False
+            if launcher.is_file() and not launcher.is_symlink() and os.access(launcher, os.X_OK):
+                ok, _ = QProcess.startDetached(str(launcher), [])
+            if not ok:
+                ok, _ = QProcess.startDetached(sys.executable, ["-m", "vrr_doctor.gui"])
+            if ok:
+                QApplication.quit()
+            else:
+                _show_styled_message(
+                    self,
+                    title="Restart Manually",
+                    heading="Update Installed",
+                    message=f"Could not relaunch automatically. Please close and reopen {APP_DISPLAY_NAME}.",
+                    kind="warning",
+                )
 
     def deep_probe(self) -> None:
         rep = self._current_connector()
