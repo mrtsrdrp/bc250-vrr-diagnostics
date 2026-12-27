@@ -30,7 +30,10 @@ fi
 
 echo "Removing vrr-doctor user-space install..."
 rm -rf "$APP_DIR"
-rm -f "$BIN_DIR/vrr-doctor" "$BIN_DIR/vrr-doctor-cli" "$ICON_FILE" "$DESKTOP_FILE"
+rm -f "$BIN_DIR/vrr-doctor" "$BIN_DIR/vrr-doctor-cli" "$ICON_FILE" "$DESKTOP_FILE" \
+  "$DATA_HOME/icons/hicolor/48x48/apps/vrr-doctor.png" \
+  "$DATA_HOME/icons/hicolor/128x128/apps/vrr-doctor.png" \
+  "$DATA_HOME/icons/hicolor/256x256/apps/vrr-doctor.png"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true

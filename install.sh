@@ -21,11 +21,13 @@ fi
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$DATA_HOME/vrr-doctor"
-ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
+ICON_BASE="$DATA_HOME/icons/hicolor"
+ICON_SCALABLE="$ICON_BASE/scalable/apps"
+ICON_PNG_256="$ICON_BASE/256x256/apps/vrr-doctor.png"
 DESKTOP_DIR="$DATA_HOME/applications"
 
 if [[ ! -d "$REPO_DIR/vrr_doctor" || ! -f "$REPO_DIR/assets/vrr-doctor.svg" || ! -f "$REPO_DIR/uninstall.sh" ]]; then
-  echo "Error: run install.sh from a complete vrr-doctor repository directory." >&2
+  echo "Error: run install.sh from a complete repository directory." >&2
   exit 1
 fi
 
@@ -39,9 +41,9 @@ if [[ "$APP_DIR" == "$REPO_DIR" ]]; then
   exit 1
 fi
 
-echo "Installing vrr-doctor (user-space only, no sudo required)..."
+echo "Installing BC250 VRR Diagnostics (user-space only, no sudo required)..."
 
-mkdir -p "$DATA_HOME" "$BIN_DIR" "$ICON_DIR" "$DESKTOP_DIR"
+mkdir -p "$DATA_HOME" "$BIN_DIR" "$ICON_SCALABLE" "$DESKTOP_DIR"
 
 # Stage into a sibling temp directory so an interrupted copy never wipes an existing install.
 STAGE_DIR="$(mktemp -d "$DATA_HOME/.vrr-doctor-stage.XXXXXX")"
@@ -60,7 +62,35 @@ fi
 mv "$STAGE_DIR" "$APP_DIR"
 trap - EXIT
 
-install -m 644 "$APP_DIR/assets/vrr-doctor.svg" "$ICON_DIR/vrr-doctor.svg"
+install -m 644 "$APP_DIR/assets/vrr-doctor.svg" "$ICON_SCALABLE/vrr-doctor.svg"
+
+# Render crisp PNG icon sizes via PyQt6.QtSvg (works reliably in KDE Start Menu without index.theme).
+ICON_TARGET="$ICON_SCALABLE/vrr-doctor.svg"
+if python3 -c "import PyQt6.QtSvg" >/dev/null 2>&1; then
+  python3 - "$APP_DIR/assets/vrr-doctor.svg" "$ICON_BASE" <<'PYEOF'
+import pathlib, sys
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QGuiApplication, QImage, QPainter
+from PyQt6.QtSvg import QSvgRenderer
+
+svg_path, icon_base = sys.argv[1], pathlib.Path(sys.argv[2])
+app = QGuiApplication.instance() or QGuiApplication([sys.argv[0], "-platform", "offscreen"])
+renderer = QSvgRenderer(svg_path)
+if renderer.isValid():
+    for sz in (48, 128, 256):
+        out_dir = icon_base / f"{sz}x{sz}" / "apps"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        img = QImage(sz, sz, QImage.Format.Format_ARGB32)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        renderer.render(p)
+        p.end()
+        img.save(str(out_dir / "vrr-doctor.png"), "PNG")
+PYEOF
+  if [[ -f "$ICON_PNG_256" ]]; then
+    ICON_TARGET="$ICON_PNG_256"
+  fi
+fi
 
 # Safely shell-escape APP_DIR so spaces/metacharacters cannot break or inject into wrappers.
 ESCAPED_APP_DIR="$(printf '%q' "$APP_DIR")"
@@ -95,18 +125,22 @@ escape_desktop_exec() {
 }
 EXEC_VAL="$(escape_desktop_exec "$BIN_DIR/vrr-doctor")"
 
+# Absolute Icon path avoids missing hicolor index.theme lookups in KDE Plasma.
+ICON_ESCAPED="${ICON_TARGET//\\/\\\\}"
+
 cat > "$DESKTOP_DIR/vrr-doctor.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=vrr-doctor
-GenericName=VRR / FreeSync Diagnostics
-Comment=Read-only FreeSync/VRR diagnostics and safe EDID range->flags patcher
+Name=BC250 VRR Diagnostics
+GenericName=FreeSync / VRR Diagnostics
+Comment=Read-only FreeSync/VRR inspector and safe 2-byte EDID range-flag patcher
 Exec=${EXEC_VAL}
-Icon=vrr-doctor
+Icon=${ICON_ESCAPED}
 Terminal=false
 Categories=Settings;HardwareSettings;
 Keywords=FreeSync;VRR;Adaptive Sync;Display;Monitor;EDID;BC250;
 StartupNotify=true
+StartupWMClass=vrr-doctor
 EOF
 chmod 644 "$DESKTOP_DIR/vrr-doctor.desktop"
 
@@ -114,15 +148,16 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  gtk-update-icon-cache -q -t -f "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
+  gtk-update-icon-cache -q -t -f "$ICON_BASE" >/dev/null 2>&1 || true
 fi
 if command -v kbuildsycoca6 >/dev/null 2>&1; then
   kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 fi
 
 echo "Done!"
-echo "  App menu entry: $DESKTOP_DIR/vrr-doctor.desktop"
-echo "  Icon:           $ICON_DIR/vrr-doctor.svg"
-echo "  GUI command:    $BIN_DIR/vrr-doctor"
-echo "  CLI command:    $BIN_DIR/vrr-doctor-cli"
-echo "  Uninstall:      $APP_DIR/uninstall.sh"
+echo "  Start Menu name: BC250 VRR Diagnostics"
+echo "  Desktop entry:   $DESKTOP_DIR/vrr-doctor.desktop"
+echo "  Icon:            $ICON_TARGET"
+echo "  GUI command:     $BIN_DIR/vrr-doctor"
+echo "  CLI command:     $BIN_DIR/vrr-doctor-cli"
+echo "  Uninstall:       $APP_DIR/uninstall.sh"

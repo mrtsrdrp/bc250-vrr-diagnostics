@@ -1,4 +1,4 @@
-# vrr-doctor
+# BC250 VRR Diagnostics (`vrr-doctor`)
 
 Read-only FreeSync / VRR diagnostic tool and safe 2-byte EDID `range->flags` patcher for Linux (with a native PyQt6 UI for KDE / Bazzite plus a CLI).
 
