@@ -149,8 +149,8 @@ def run_privileged_probe(rep: ConnectorReport, use_pkexec: bool = False) -> dict
         "print(json.dumps(res))\n"
     )
     cmd = [runner, _python_exe(), "-c", probe_code, card_num, short_name, aux_path or ""]
-    out = subprocess.check_output(cmd, text=True, timeout=300)
-    return json.loads(out.strip() or "{}")
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=True, timeout=300)
+    return json.loads(proc.stdout.strip() or "{}")
 
 
 def prepare_patch_bundle(rep: ConnectorReport) -> tuple[Path, Path, Path, dict[str, Any]]:

@@ -94,6 +94,24 @@ QPushButton#SecondaryBtn:disabled {
     color: rgba(148, 163, 184, 0.45);
     border-color: rgba(148, 163, 184, 0.18);
 }
+QPushButton#InfoBtn {
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.50);
+    background-color: rgba(148, 163, 184, 0.10);
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 0px;
+}
+QPushButton#InfoBtn:hover {
+    border-color: #38bdf8;
+    color: #38bdf8;
+    background-color: rgba(56, 189, 248, 0.14);
+}
 QTabWidget::pane {
     border: none;
     margin-top: 6px;
@@ -122,10 +140,81 @@ QPlainTextEdit#ReportBox {
 }
 """
 
+_INFO_TEXTS = {
+    "rescan": (
+        "Rescan",
+        "Reads your connected display, EDID, DRM vrr_capable property, and KDE Adaptive Sync "
+        "setting again.\n\n• Needs password: No\n• Changes anything: No (read-only)",
+    ),
+    "probe": (
+        "Deep Probe DPCD / debugfs",
+        "Asks for your password (pkexec) to read two root-only diagnostics:\n"
+        "• debugfs vrr_range (the min/max Hz the kernel actually accepts)\n"
+        "• DisplayPort DPCD 0x00007 (checks whether your monitor advertises Adaptive-Sync over the cable)\n\n"
+        "• Needs password: Yes\n• Changes anything: No (read-only)",
+    ),
+    "update": (
+        "Check for Updates",
+        "Manually checks GitHub once over HTTPS to see if a newer version is available.\n"
+        "Never runs automatically on startup or in the background, and sends no personal data.\n"
+        "If an update exists, you will be asked before anything is downloaded or installed.\n\n"
+        "• Needs password: No (user-space only)\n• Changes anything: Only if you confirm an update",
+    ),
+    "test": (
+        "Step 1: Test Fix (RAM-Only)",
+        "Saves an untouched backup of your EDID and a 2-byte patched copy in "
+        "~/.local/state/vrr-doctor/, then loads the patched copy into kernel memory "
+        "(debugfs edid_override) and re-detects your display.\n\n"
+        "• Your screen will blink once.\n"
+        "• Safe: nothing is written to boot or firmware — rebooting always restores stock state.\n"
+        "• Needs password: Yes",
+    ),
+    "revert": (
+        "Revert RAM Test",
+        "Clears the temporary RAM-only EDID override from debugfs and re-detects your "
+        "monitor's native built-in EDID.\n\n"
+        "• Needs password: Yes\n• Affects permanent /etc/firmware/edid/ install: No",
+    ),
+    "persist": (
+        "Step 2: Install Permanently…",
+        "Makes the 2-byte EDID override survive reboots and Bazzite updates by:\n"
+        "1. Copying the patched EDID to /etc/firmware/edid/\n"
+        "2. Adding /etc/dracut.conf.d/vrr-doctor-edid.conf so it is bundled into the initramfs\n"
+        "3. Adding firmware_class.path=/etc/firmware and drm.edid_firmware=... via rpm-ostree kargs\n\n"
+        "You will see the exact commands before confirming. A revert script is saved in "
+        "~/.local/state/vrr-doctor/, and your previous GRUB entry stays intact as a fallback.\n\n"
+        "• Needs password: Yes\n• Reboot required: Yes",
+    ),
+    "copy": (
+        "Copy Report",
+        "Copies the sanitized markdown report to your clipboard so you can paste it into a "
+        "GitHub issue or forum post.\n\n"
+        "Excluded: serial numbers, usernames, hostnames, home paths, display UUIDs, PCI slots, "
+        "raw cmdline values, and raw EDID bytes.",
+    ),
+}
+
+
+def _is_auth_cancelled(exc: Exception) -> bool:
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = (exc.stderr or "").lower()
+        if exc.returncode == 126:
+            return True
+        if any(tok in stderr for tok in ("dismissed", "cancelled", "canceled", "user did not")):
+            return True
+    return False
+
 
 def _format_exc(exc: Exception) -> str:
-    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
-        return f"{exc}\n\n{exc.stderr.strip()}"
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = (exc.stderr or "").strip()
+        if _is_auth_cancelled(exc):
+            return "Authentication was cancelled. No changes were made."
+        if exc.returncode == 127 and ("not authorized" in stderr.lower() or "authorization" in stderr.lower()):
+            return "Authorization was denied. No changes were made."
+        if stderr:
+            return stderr
+        return f"Command failed (exit code {exc.returncode})."
     return str(exc)
 
 
@@ -184,12 +273,51 @@ def _make_finding_card(level: str, message: str) -> QFrame:
     return card
 
 
+def _make_info_btn(parent: QWidget, info_key: str) -> QPushButton:
+    title, text = _INFO_TEXTS[info_key]
+    btn = QPushButton("i")
+    btn.setObjectName("InfoBtn")
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn.setToolTip(text)
+    btn.setAccessibleName(f"Info about {title}")
+    btn.clicked.connect(lambda: _show_plain_info(parent, title, text))
+    return btn
+
+
+def _show_plain_info(parent: QWidget, title: str, text: str) -> None:
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Information)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.exec()
+
+
+def _show_plain_warning(parent: QWidget, title: str, text: str, critical: bool = False) -> None:
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Critical if critical else QMessageBox.Icon.Warning)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.exec()
+
+
+def _with_info(btn: QPushButton, parent: QWidget, info_key: str) -> QWidget:
+    wrap = QWidget()
+    lay = QHBoxLayout(wrap)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(4)
+    lay.addWidget(btn)
+    lay.addWidget(_make_info_btn(parent, info_key))
+    return wrap
+
+
 class VrrDoctorWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_DISPLAY_NAME}  v{__version__}")
-        self.setMinimumSize(780, 620)
-        self.resize(900, 720)
+        self.setMinimumSize(860, 640)
+        self.resize(1000, 720)
         self.app_icon = _find_app_icon()
         if not self.app_icon.isNull():
             self.setWindowIcon(self.app_icon)
@@ -237,7 +365,7 @@ class VrrDoctorWindow(QMainWindow):
 
         # --- Display selector & probe toolbar ---
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(8)
+        toolbar.setSpacing(10)
         lbl_disp = QLabel("Display:")
         lbl_disp.setStyleSheet("font-weight: 600;")
         toolbar.addWidget(lbl_disp)
@@ -248,19 +376,17 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_refresh = QPushButton("Rescan")
         self.btn_refresh.setObjectName("SecondaryBtn")
         self.btn_refresh.clicked.connect(self.refresh)
-        toolbar.addWidget(self.btn_refresh)
+        toolbar.addWidget(_with_info(self.btn_refresh, self, "rescan"))
 
         self.btn_probe = QPushButton("Deep Probe DPCD / debugfs")
         self.btn_probe.setObjectName("SecondaryBtn")
-        self.btn_probe.setToolTip("Runs a read-only pkexec check for DPCD 0x00007 and debugfs vrr_range")
         self.btn_probe.clicked.connect(self.deep_probe)
-        toolbar.addWidget(self.btn_probe)
+        toolbar.addWidget(_with_info(self.btn_probe, self, "probe"))
 
         self.btn_update = QPushButton("Check for Updates")
         self.btn_update.setObjectName("SecondaryBtn")
-        self.btn_update.setToolTip("Manual HTTPS check against GitHub (never runs automatically)")
         self.btn_update.clicked.connect(self.check_updates)
-        toolbar.addWidget(self.btn_update)
+        toolbar.addWidget(_with_info(self.btn_update, self, "update"))
         main_lay.addLayout(toolbar)
 
         # --- Tabs ---
@@ -299,23 +425,23 @@ class VrrDoctorWindow(QMainWindow):
         act_lay.addWidget(self.patch_status_lbl)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        btn_row.setSpacing(12)
         self.btn_test = QPushButton("Step 1: Test Fix (RAM-Only)")
         self.btn_test.setObjectName("PrimaryBtn")
         self.btn_test.clicked.connect(self.test_runtime_fix)
-        btn_row.addWidget(self.btn_test)
+        btn_row.addWidget(_with_info(self.btn_test, self, "test"))
 
         self.btn_revert = QPushButton("Revert RAM Test")
         self.btn_revert.setObjectName("SecondaryBtn")
         self.btn_revert.clicked.connect(self.revert_test)
-        btn_row.addWidget(self.btn_revert)
+        btn_row.addWidget(_with_info(self.btn_revert, self, "revert"))
 
         btn_row.addStretch(1)
 
         self.btn_persist = QPushButton("Step 2: Install Permanently…")
         self.btn_persist.setObjectName("SecondaryBtn")
         self.btn_persist.clicked.connect(self.install_persistent)
-        btn_row.addWidget(self.btn_persist)
+        btn_row.addWidget(_with_info(self.btn_persist, self, "persist"))
         act_lay.addLayout(btn_row)
         ov_lay.addWidget(action_card)
 
@@ -341,7 +467,7 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_copy = QPushButton("Copy Report")
         self.btn_copy.setObjectName("PrimaryBtn")
         self.btn_copy.clicked.connect(self.copy_report)
-        b_lay.addWidget(self.btn_copy)
+        b_lay.addWidget(_with_info(self.btn_copy, self, "copy"))
         rep_lay.addWidget(banner)
 
         self.report_box = QPlainTextEdit()
@@ -428,7 +554,6 @@ class VrrDoctorWindow(QMainWindow):
         else:
             self._set_pill("CHECK NEEDED", "#ef4444", "rgba(239, 68, 68, 0.16)")
 
-        # Stat tiles
         range_str = "n/a"
         flag_str = "n/a"
         if rep.edid and rep.edid.range_desc:
@@ -465,13 +590,13 @@ class VrrDoctorWindow(QMainWindow):
             result = check_for_updates()
         except Exception as exc:
             self.statusBar().showMessage("Update check failed.")
-            QMessageBox.warning(self, "Update Check Failed", _format_exc(exc))
+            _show_plain_warning(self, "Update Check Failed", _format_exc(exc))
             self.btn_update.setEnabled(True)
             return
 
         if not result.update_available:
             self.statusBar().showMessage(result.message)
-            QMessageBox.information(self, "Up to Date", result.message)
+            _show_plain_info(self, "Up to Date", result.message)
             self.btn_update.setEnabled(True)
             return
 
@@ -497,14 +622,14 @@ class VrrDoctorWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Updated to v{result.latest_version}. Restart the app to load the new version."
             )
-            QMessageBox.information(
+            _show_plain_info(
                 self,
                 "Update Complete",
                 f"Updated to v{result.latest_version}. Please close and reopen {APP_DISPLAY_NAME}.\n\n{output}",
             )
         except Exception as exc:
             self.statusBar().showMessage("Update failed.")
-            QMessageBox.critical(self, "Update Failed", _format_exc(exc))
+            _show_plain_warning(self, "Update Failed", _format_exc(exc), critical=True)
         finally:
             self.btn_update.setEnabled(True)
 
@@ -518,7 +643,10 @@ class VrrDoctorWindow(QMainWindow):
             self._render_selected()
             self.statusBar().showMessage("Read-only DPCD / debugfs probe complete.")
         except Exception as exc:
-            QMessageBox.warning(self, "Deep Probe Failed", _format_exc(exc))
+            if _is_auth_cancelled(exc):
+                self.statusBar().showMessage("Deep Probe cancelled — no password entered, nothing changed.")
+                return
+            _show_plain_warning(self, "Deep Probe Failed", _format_exc(exc))
 
     def test_runtime_fix(self) -> None:
         rep = self._current_connector()
@@ -528,7 +656,7 @@ class VrrDoctorWindow(QMainWindow):
             raw = Path(rep.edid_path).read_bytes()
             _, meta = patch_edid_range_flag(raw)
         except Exception as exc:
-            QMessageBox.critical(self, "Patch Validation Failed", _format_exc(exc))
+            _show_plain_warning(self, "Patch Validation Failed", _format_exc(exc), critical=True)
             return
 
         confirm = QMessageBox.question(
@@ -542,6 +670,8 @@ class VrrDoctorWindow(QMainWindow):
             "Nothing is saved to boot/firmware. Your screen will blink once.\n"
             "If anything goes wrong, rebooting restores stock state immediately.\n\n"
             "Proceed?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
@@ -556,7 +686,10 @@ class VrrDoctorWindow(QMainWindow):
                 "Enable Adaptive Sync in Display Settings and test in a game."
             )
         except Exception as exc:
-            QMessageBox.critical(self, "Runtime Test Failed", _format_exc(exc))
+            if _is_auth_cancelled(exc):
+                self.statusBar().showMessage("RAM-only test cancelled — no override applied.")
+                return
+            _show_plain_warning(self, "Runtime Test Failed", _format_exc(exc), critical=True)
 
     def revert_test(self) -> None:
         rep = self._current_connector()
@@ -568,7 +701,10 @@ class VrrDoctorWindow(QMainWindow):
             self.refresh()
             self.statusBar().showMessage(f"Reverted RAM-only override on {rep.short_name}.")
         except Exception as exc:
-            QMessageBox.critical(self, "Revert Failed", _format_exc(exc))
+            if _is_auth_cancelled(exc):
+                self.statusBar().showMessage("Revert cancelled — nothing changed.")
+                return
+            _show_plain_warning(self, "Revert Failed", _format_exc(exc), critical=True)
 
     def install_persistent(self) -> None:
         rep = self._current_connector()
@@ -581,11 +717,11 @@ class VrrDoctorWindow(QMainWindow):
             preview_path = bundle[1] if bundle else Path(STATE_ROOT) / "<timestamp>" / make_edid_filename(rep)
             plan = build_bazzite_install_plan(self.sys_info, rep, preview_path)
         except Exception as exc:
-            QMessageBox.critical(self, "Install Plan Failed", _format_exc(exc))
+            _show_plain_warning(self, "Install Plan Failed", _format_exc(exc), critical=True)
             return
 
         if not plan["supported"]:
-            QMessageBox.information(
+            _show_plain_info(
                 self,
                 "Manual Install Needed",
                 f"{plan['reason']}\n\nUse `vrr-doctor-cli patch` or Step 1 first to generate a patched EDID.",
@@ -601,7 +737,13 @@ class VrrDoctorWindow(QMainWindow):
             "A revert script will be saved in your private backup folder.\n\n"
             "Apply these persistent changes now?"
         )
-        confirm = QMessageBox.question(self, "Confirm Persistent Install", preview)
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Persistent Install",
+            preview,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
         if confirm != QMessageBox.StandardButton.Yes:
             return
 
@@ -614,10 +756,13 @@ class VrrDoctorWindow(QMainWindow):
             output = apply_bazzite_persistent(
                 self.sys_info, rep, patched_path, bundle_dir, use_pkexec=True
             )
-            QMessageBox.information(self, "Persistent Install Result", output)
+            _show_plain_info(self, "Persistent Install Result", output)
             self.statusBar().showMessage("Persistent install staged. Reboot to verify before deleting any backup.")
         except Exception as exc:
-            QMessageBox.critical(self, "Persistent Install Failed", _format_exc(exc))
+            if _is_auth_cancelled(exc):
+                self.statusBar().showMessage("Persistent install cancelled — nothing changed.")
+                return
+            _show_plain_warning(self, "Persistent Install Failed", _format_exc(exc), critical=True)
 
 
 def main() -> int:
