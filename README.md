@@ -51,6 +51,26 @@ bundles cleanly into `rpm-ostree`'s initramfs (verifiable with `lsinitrd`) and p
 - `PyQt6` (optional, for GUI; preinstalled on Bazzite KDE)
 - `pkexec` (for GUI privileged actions) or `sudo` (for CLI)
 
+## Quick Install (1 Command, App Menu Icon Included)
+
+User-space only — no `sudo` and no `rpm-ostree` changes required:
+
+```bash
+git clone https://github.com/mrtsrdrp/bc250-vrr-diagnostics.git && cd bc250-vrr-diagnostics && ./install.sh
+```
+
+This adds **vrr-doctor** (with its icon) to your Start Menu / Application Launcher and installs:
+- `vrr-doctor` (GUI) and `vrr-doctor-cli` (CLI) in `~/.local/bin/`
+- App files in `~/.local/share/vrr-doctor/`
+- Icon in `~/.local/share/icons/hicolor/scalable/apps/vrr-doctor.svg`
+- Launcher in `~/.local/share/applications/vrr-doctor.desktop`
+
+To uninstall cleanly (leaves any backups and `/etc/firmware/edid/` overrides untouched):
+
+```bash
+~/.local/share/vrr-doctor/uninstall.sh
+```
+
 ## Usage
 
 ### GUI (native KDE / Bazzite)
