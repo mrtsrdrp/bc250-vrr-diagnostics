@@ -19,6 +19,7 @@ from vrr_doctor.core import (
     _parse_amd_vsdb,
     analyze_edid,
     apply_privileged_probe,
+    build_overview_items,
     build_sanitized_report,
     carry_forward_probe,
     patch_edid_range_flag,
@@ -374,6 +375,90 @@ class TestVrrDoctorCore(unittest.TestCase):
         old_no_edid = _make_rep("card1-DP-1", None)
         apply_privileged_probe(old_no_edid, {"dpcd_max_downspread": 0x80})
         self.assertFalse(carry_forward_probe(old_no_edid, _make_rep("card1-DP-1", edid_a)))
+
+    def test_build_overview_items_two_sections_and_help(self) -> None:
+        edid = analyze_edid(_make_synthetic_edid(range_flags=0x01))
+        rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["3440x1440"], vrr_capable=0, max_bpc=10,
+            colorspace="Default", subconnector="Native", hdr_metadata_active=False,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy="Automatic", edid=edid, edid_path="", dp_aux_path=None, findings=[],
+        )
+
+        # Before Deep Probe: basic populated, all 3 probe rows pending
+        before = build_overview_items(rep)
+        basic = [i for i in before if i.section == "basic"]
+        probe = [i for i in before if i.section == "probe"]
+        self.assertTrue(len(basic) >= 5)
+        self.assertEqual([i.key for i in probe], ["probe_vrr_range", "probe_dpcd_base", "probe_dpcd_ext"])
+        self.assertTrue(all(i.level == "pending" for i in probe))
+        for it in before:
+            self.assertTrue(it.label and it.summary and it.what_it_is and it.what_it_means)
+
+        # After Deep Probe with DPCD 0x80 + 48-165 Hz + ext 0x80
+        apply_privileged_probe(
+            rep,
+            {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_rev": 0x12, "dpcd_max_downspread": 0x80, "dpcd_ext_max_downspread": 0x80},
+        )
+        p_map = {i.key: i for i in build_overview_items(rep) if i.section == "probe"}
+        self.assertEqual(p_map["probe_vrr_range"].level, "ok")
+        self.assertEqual(p_map["probe_dpcd_base"].level, "error")
+        self.assertIn("OSD", p_map["probe_dpcd_base"].what_it_means)
+        self.assertEqual(p_map["probe_dpcd_ext"].level, "error")
+
+        # After OSD toggle on: all ok
+        apply_privileged_probe(
+            rep,
+            {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_rev": 0x12, "dpcd_max_downspread": 0xC0, "dpcd_ext_max_downspread": 0xC0},
+        )
+        p_ok = {i.key: i for i in build_overview_items(rep) if i.section == "probe"}
+        self.assertTrue(all(i.level == "ok" for i in p_ok.values()))
+
+        # Extended cap absent (normal DP 1.2) -> info; disagreement -> warn
+        apply_privileged_probe(rep, {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_max_downspread": 0xC0})
+        self.assertEqual({i.key: i for i in build_overview_items(rep)}["probe_dpcd_ext"].level, "info")
+
+        apply_privileged_probe(rep, {"dpcd_max_downspread": 0x80, "dpcd_ext_max_downspread": 0xC0})
+        self.assertEqual({i.key: i for i in build_overview_items(rep)}["probe_dpcd_ext"].level, "warn")
+
+        # Non-DP connector with unreadable DPCD reports Unavailable (not "normal on DP 1.2")
+        hdmi_rep = ConnectorReport(
+            card="card1", connector="card1-HDMI-A-1", short_name="HDMI-A-1", connector_id=2, driver="amdgpu",
+            enabled="enabled", modes_sample=["1920x1080"], vrr_capable=None, max_bpc=8,
+            colorspace="Default", subconnector=None, hdr_metadata_active=False,
+            probe_executed=True, vrr_range_min=0, vrr_range_max=0, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=None, edid=edid, edid_path="/sys/class/drm/card1-HDMI-A-1/edid",
+            dp_aux_path="/dev/drm_dp_aux0", findings=[], probe_cached=True,
+        )
+        hm = {i.key: i for i in build_overview_items(hdmi_rep)}
+        self.assertEqual(hm["vrr_capable"].summary, "Unavailable")
+        self.assertNotIn("kde_policy", hm)
+        self.assertEqual(hm["probe_vrr_range"].level, "error")
+        self.assertEqual(hm["probe_dpcd_base"].level, "info")
+        self.assertEqual(hm["probe_dpcd_ext"].summary, "Unavailable")
+        self.assertNotIn("DP 1.2", hm["probe_dpcd_ext"].summary)
+        for pk in ("probe_vrr_range", "probe_dpcd_base", "probe_dpcd_ext"):
+            self.assertIn("Cached from prior run", hm[pk].what_it_means)
+
+        # Zero-PII boundary check on OverviewItem text
+        for it in hm.values():
+            blob = f"{it.label} {it.summary} {it.what_it_is} {it.what_it_means}"
+            self.assertNotIn("/sys/class/", blob)
+            self.assertNotIn("/dev/drm_dp_aux", blob)
+            self.assertNotIn(edid.sha256, blob)
+            self.assertNotIn(edid.model_name, blob)
+            self.assertNotIn(edid.manufacturer, blob)
+
+        # Missing EDID + PCON warning render cleanly
+        rep.edid = None
+        rep.subconnector = "HDMI"
+        rep.short_name = "DP-1"
+        missing_map = {i.key: i for i in build_overview_items(rep)}
+        self.assertEqual(missing_map["edid_missing"].level, "error")
+        self.assertEqual(missing_map["connection"].level, "warn")
 
     def test_root_edid_validator_rejects_symlinks_and_bad_edid(self) -> None:
         ns: dict = {}

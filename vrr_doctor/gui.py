@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import subprocess
 import sys
@@ -41,8 +42,10 @@ from .actions import (
 )
 from .core import (
     ConnectorReport,
+    OverviewItem,
     SystemInfo,
     apply_privileged_probe,
+    build_overview_items,
     build_sanitized_report,
     carry_forward_probe,
     patch_edid_range_flag,
@@ -67,6 +70,7 @@ _LEVEL_STYLE = {
     "warn": ("#f59e0b", "WARN", "rgba(245, 158, 11, 0.14)"),
     "error": ("#ef4444", "ISSUE", "rgba(239, 68, 68, 0.14)"),
     "info": ("#38bdf8", "INFO", "rgba(56, 189, 248, 0.14)"),
+    "pending": ("#94a3b8", "—", "rgba(148, 163, 184, 0.12)"),
 }
 
 _DIALOG_BADGE = {
@@ -517,28 +521,80 @@ def _make_stat_tile(title: str, value: str) -> QFrame:
     return tile
 
 
-def _make_finding_card(level: str, message: str) -> QFrame:
-    color, badge_text, bg = _LEVEL_STYLE.get(level, ("#94a3b8", level.upper(), "rgba(148,163,184,0.12)"))
+def _make_section_header(title: str, pill_text: str = "", pill_color: str = "#94a3b8") -> QWidget:
+    row = QWidget()
+    lay = QHBoxLayout(row)
+    lay.setContentsMargins(2, 6, 2, 2)
+    lay.setSpacing(8)
+    lbl = QLabel(title.upper())
+    lbl.setTextFormat(Qt.TextFormat.PlainText)
+    lbl.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.7px; color: #94a3b8;")
+    lay.addWidget(lbl)
+    lay.addStretch(1)
+    if pill_text:
+        pill = QLabel(pill_text)
+        pill.setTextFormat(Qt.TextFormat.PlainText)
+        pill.setStyleSheet(
+            f"color: {pill_color}; border: 1px solid {pill_color}; "
+            "border-radius: 9px; padding: 1px 8px; font-size: 10px; font-weight: 600;"
+        )
+        lay.addWidget(pill)
+    return row
+
+
+def _make_overview_row(parent: QWidget, item: OverviewItem) -> QFrame:
+    color, badge_text, bg = _LEVEL_STYLE.get(item.level, ("#94a3b8", item.level.upper(), "rgba(148,163,184,0.12)"))
     card = QFrame()
     card.setObjectName("FindingCard")
     lay = QHBoxLayout(card)
-    lay.setContentsMargins(12, 9, 12, 9)
+    lay.setContentsMargins(12, 8, 10, 8)
     lay.setSpacing(10)
 
     badge = QLabel(badge_text)
+    badge.setTextFormat(Qt.TextFormat.PlainText)
     badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
     badge.setFixedWidth(56)
     badge.setStyleSheet(
         f"color: {color}; background-color: {bg}; border: 1px solid {color}; "
         "border-radius: 5px; padding: 2px 4px; font-size: 10px; font-weight: 700;"
     )
-    msg_lbl = QLabel(message)
-    msg_lbl.setTextFormat(Qt.TextFormat.PlainText)
-    msg_lbl.setWordWrap(True)
-    msg_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
-    lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
-    lay.addWidget(msg_lbl, 1)
+    text_col = QVBoxLayout()
+    text_col.setContentsMargins(0, 0, 0, 0)
+    text_col.setSpacing(1)
+    lbl_name = QLabel(item.label)
+    lbl_name.setTextFormat(Qt.TextFormat.PlainText)
+    lbl_name.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8;")
+    lbl_val = QLabel(item.summary)
+    lbl_val.setTextFormat(Qt.TextFormat.PlainText)
+    lbl_val.setWordWrap(True)
+    lbl_val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    if item.level == "pending":
+        lbl_val.setStyleSheet("font-size: 12px; color: #94a3b8; font-style: italic;")
+    else:
+        lbl_val.setStyleSheet("font-size: 12px;")
+    text_col.addWidget(lbl_name)
+    text_col.addWidget(lbl_val)
+    lay.addLayout(text_col, 1)
+
+    detail_text = f"What this checks:\n{item.what_it_is}\n\nWhat your result means:\n{item.what_it_means}"
+    info_btn = QPushButton("i")
+    info_btn.setObjectName("InfoBtn")
+    info_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    info_btn.setToolTip(html.escape(detail_text, quote=True).replace("\n", "<br>"))
+    info_btn.setAccessibleName(f"Info about {item.label}")
+    info_btn.clicked.connect(
+        lambda _checked=False, lbl=item.label, msg=detail_text: _show_styled_message(
+            parent,
+            title="Check Details",
+            heading=lbl,
+            message=msg,
+            kind="info",
+            accept_text="Got It",
+        )
+    )
+    lay.addWidget(info_btn, 0, Qt.AlignmentFlag.AlignVCenter)
     return card
 
 
@@ -989,6 +1045,8 @@ class VrrDoctorWindow(QMainWindow):
             item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
     def _set_pill(self, text: str, color: str, bg: str) -> None:
@@ -1143,8 +1201,29 @@ class VrrDoctorWindow(QMainWindow):
         self.stats_row.addWidget(_make_stat_tile("Range Flag", flag_str))
         self.stats_row.addWidget(_make_stat_tile("Color / HDR", color_str))
 
-        for level, msg in rep.findings:
-            self.findings_lay.addWidget(_make_finding_card(level, msg))
+        overview_items = build_overview_items(rep)
+        basic_items = [it for it in overview_items if it.section == "basic"]
+        probe_items = [it for it in overview_items if it.section == "probe"]
+
+        self.findings_lay.addWidget(_make_section_header("Automatic Checks · Read-Only (no password)"))
+        for item in basic_items:
+            self.findings_lay.addWidget(_make_overview_row(self, item))
+
+        if not rep.probe_executed:
+            probe_pill, probe_color = "Needs Deep Probe", "#f59e0b"
+        elif rep.probe_cached:
+            probe_pill, probe_color = "Cached · re-run after OSD changes", "#38bdf8"
+        else:
+            probe_pill, probe_color = "Updated", "#22c55e"
+        self.findings_lay.addWidget(
+            _make_section_header(
+                "Deep Probe Checks · Root Read-Only",
+                pill_text=probe_pill,
+                pill_color=probe_color,
+            )
+        )
+        for item in probe_items:
+            self.findings_lay.addWidget(_make_overview_row(self, item))
         self.findings_lay.addStretch(1)
 
         patch_note = rep.edid.patch_reason if rep.edid else "EDID unavailable."

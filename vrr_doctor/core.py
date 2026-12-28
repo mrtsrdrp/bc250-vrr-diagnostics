@@ -154,6 +154,17 @@ class SystemInfo:
     cmdline_issues: list[str]
 
 
+@dataclasses.dataclass
+class OverviewItem:
+    key: str
+    section: str  # "basic" | "probe"
+    level: str  # "ok" | "warn" | "error" | "info" | "pending"
+    label: str
+    summary: str
+    what_it_is: str
+    what_it_means: str
+
+
 def _read_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
@@ -704,6 +715,417 @@ def _build_findings(rep: ConnectorReport) -> list[tuple[str, str]]:
     return findings
 
 
+def build_overview_items(rep: ConnectorReport) -> list[OverviewItem]:
+    """Build two-section overview items (automatic read-only vs. Deep Probe) with plain-English help."""
+    items: list[OverviewItem] = []
+
+    # --- Section 1: Automatic Read-Only Checks (no password required) ---
+    is_dp = rep.short_name.startswith("DP-")
+    if rep.subconnector == "Native":
+        conn_level, conn_sum = "ok", f"{_md_safe(rep.short_name)} — Native connection"
+        conn_means = (
+            "Your display is connected directly with no active adapter (PCON) in between. "
+            + (
+                "Native DisplayPort is the best case for FreeSync / VRR on Linux."
+                if is_dp
+                else "Direct connections are generally the most reliable setup for VRR on Linux."
+            )
+        )
+    elif rep.subconnector == "HDMI" and is_dp:
+        conn_level, conn_sum = "warn", f"{_md_safe(rep.short_name)} — DP-to-HDMI adapter (PCON)"
+        conn_means = (
+            "An active DisplayPort-to-HDMI adapter sits between your GPU and monitor. "
+            "VRR over adapters often fails unless the adapter and kernel driver both support HDMI VRR passthrough."
+        )
+    elif rep.subconnector:
+        sub = _md_safe(rep.subconnector)
+        conn_level, conn_sum = "info", f"{_md_safe(rep.short_name)} — {sub}"
+        conn_means = (
+            f"The kernel reports subconnector type '{sub}'. "
+            "Direct DisplayPort is generally the most reliable connection for VRR on AMD GPUs."
+        )
+    else:
+        conn_level, conn_sum = "info", f"{_md_safe(rep.short_name)} — Subconnector not reported"
+        conn_means = (
+            "The kernel did not expose a subconnector property for this output (common on some HDMI connectors). "
+            "Direct connections without adapters work best for VRR."
+        )
+    items.append(
+        OverviewItem(
+            key="connection",
+            section="basic",
+            level=conn_level,
+            label="Connection Type",
+            summary=conn_sum,
+            what_it_is="Checks whether your display is connected directly or through an active adapter/converter (PCON).",
+            what_it_means=conn_means,
+        )
+    )
+
+    if rep.edid:
+        if not rep.edid.checksums_ok:
+            items.append(
+                OverviewItem(
+                    key="edid_checksum",
+                    section="basic",
+                    level="error",
+                    label="EDID Integrity",
+                    summary="Invalid EDID checksum",
+                    what_it_is="Checks the built-in checksum byte of each 128-byte block in your monitor's EDID.",
+                    what_it_means=(
+                        "At least one EDID block is corrupted or malformed. "
+                        "For safety, automatic EDID patching is refused until the EDID is valid."
+                    ),
+                )
+            )
+
+        if rep.edid.continuous_freq:
+            cf_level, cf_sum = "ok", "Supported (continuous frequencies ON)"
+            cf_means = (
+                "Your monitor says it can run variable refresh rates continuously within its range, "
+                "which Linux requires before enabling FreeSync / VRR."
+            )
+        else:
+            cf_level, cf_sum = "warn", "Disabled (continuous frequencies OFF)"
+            cf_means = (
+                "Your monitor's EDID does not advertise continuous-frequency support (byte 24 bit 0). "
+                "Linux drm_edid.c will not enable VRR without it, and the 2-byte flag patch cannot fix this."
+            )
+        items.append(
+            OverviewItem(
+                key="edid_cont",
+                section="basic",
+                level=cf_level,
+                label="EDID Continuous Frequencies",
+                summary=cf_sum,
+                what_it_is="Checks EDID base byte 24 bit 0, which tells Linux whether the panel supports variable refresh rates.",
+                what_it_means=cf_means,
+            )
+        )
+
+        rd = rep.edid.range_desc
+        if rd:
+            fname = EDID_RANGE_FLAG_NAMES.get(rd.flags, f"0x{rd.flags:02x}")
+            if rd.flags == EDID_FLAG_RANGE_LIMITS_ONLY:
+                rf_level, rf_sum = "ok", f"{fname} — {rd.min_vfreq}–{rd.max_vfreq} Hz"
+                rf_means = (
+                    f"Good! Linux accepts range descriptor flag 0x01 and reads {rd.min_vfreq}–{rd.max_vfreq} Hz. "
+                    "No EDID patch is needed."
+                )
+            elif rd.flags == EDID_FLAG_DEFAULT_GTF:
+                rf_level, rf_sum = "error", f"{fname} — {rd.min_vfreq}–{rd.max_vfreq} Hz (ignored by Linux)"
+                rf_means = (
+                    "This is the classic BC-250 / Linux VRR bug: your monitor lists "
+                    f"{rd.min_vfreq}–{rd.max_vfreq} Hz, but labels it 'Default GTF (0x00)' instead of "
+                    "'Range Limits Only (0x01)'. Linux ignores it for VRR. If eligible below, Step 1 can test the 2-byte fix safely."
+                )
+            else:
+                rf_level, rf_sum = "warn", f"{fname} — {rd.min_vfreq}–{rd.max_vfreq} Hz"
+                rf_means = (
+                    f"Linux expects flag 0x01 (Range Limits Only), but your EDID reports {fname}. "
+                    "Automatic patching only modifies 0x00 (Default GTF) for safety."
+                )
+        else:
+            rf_level, rf_sum = "warn", "Missing Display Range Limits (0xFD)"
+            rf_means = (
+                "No base EDID 0xFD range descriptor was found, so Linux cannot determine your monitor's VRR Hz range from the base EDID. "
+                "Automatic patching is not available for this case."
+            )
+        items.append(
+            OverviewItem(
+                key="edid_flags",
+                section="basic",
+                level=rf_level,
+                label="EDID Range & Flags (0xFD)",
+                summary=rf_sum,
+                what_it_is="Checks the monitor's advertised min/max refresh rate (Hz) and the format flag Linux drm_edid.c requires to accept it.",
+                what_it_means=rf_means,
+            )
+        )
+
+        if rep.edid.max_mode_hfreq_khz and rd and rep.edid.max_mode_hfreq_khz > rd.max_hfreq_khz:
+            items.append(
+                OverviewItem(
+                    key="hfreq_note",
+                    section="basic",
+                    level="info",
+                    label="DisplayID Horizontal Clock Note",
+                    summary=f"{rep.edid.max_mode_hfreq_khz} kHz > EDID max {rd.max_hfreq_khz} kHz",
+                    what_it_is="Compares the highest DisplayID video mode against the max horizontal frequency listed in the base EDID.",
+                    what_it_means=(
+                        "Your monitor's fastest mode exceeds its own listed base EDID horizontal limit. "
+                        "This is usually fine, just test your highest refresh rate for stability/blanking."
+                    ),
+                )
+            )
+
+        ext_parts: list[str] = []
+        if rep.edid.has_amd_vsdb:
+            caps_str = f", caps=0x{rep.edid.amd_vsdb_caps:02x}" if rep.edid.amd_vsdb_caps is not None else ""
+            ext_parts.append(
+                f"AMD VSDB ({rep.edid.amd_vsdb_min_hz}–{rep.edid.amd_vsdb_max_hz} Hz{caps_str})"
+            )
+        if rep.edid.has_displayid_vrr_block:
+            ext_parts.append("DisplayID VRR (0x25)")
+        if ext_parts:
+            ev_sum = " | ".join(ext_parts)
+            ev_means = (
+                "AMD FreeSync VSDB is used over HDMI, but amdgpu ignores it on native DisplayPort "
+                "(relying on EDID 0xFD + DPCD 0x00007 instead)."
+                if rep.edid.has_amd_vsdb and not rep.edid.has_displayid_vrr_block
+                else "Your EDID includes extra VRR metadata blocks. On native DisplayPort, amdgpu mainly checks EDID 0xFD and DPCD 0x00007."
+            )
+            ev_level = "ok" if rep.edid.has_displayid_vrr_block else "info"
+        else:
+            ev_level = "info"
+            ev_sum = "None advertised"
+            ev_means = "No extra AMD VSDB or DisplayID VRR (0x25) extension block was found. That's normal for many native DisplayPort monitors."
+        items.append(
+            OverviewItem(
+                key="edid_ext_vrr",
+                section="basic",
+                level=ev_level,
+                label="Extra VRR Metadata Blocks",
+                summary=ev_sum,
+                what_it_is="Checks EDID extension blocks for AMD FreeSync VSDB (CTA-861) and DisplayID Adaptive-Sync (tag 0x25).",
+                what_it_means=ev_means,
+            )
+        )
+    else:
+        items.append(
+            OverviewItem(
+                key="edid_missing",
+                section="basic",
+                level="error",
+                label="Monitor EDID",
+                summary="Could not read or parse EDID",
+                what_it_is="Reads the monitor's EDID descriptor bytes from Linux sysfs.",
+                what_it_means=(
+                    "Without a readable EDID, this app cannot inspect refresh range flags or offer automatic patching. "
+                    "Try reconnecting the display and clicking Rescan."
+                ),
+            )
+        )
+
+    if rep.vrr_capable == 1:
+        vc_level, vc_sum = "ok", "Capable (1) — VRR unlocked"
+        vc_means = "The Linux kernel confirms this display supports VRR/FreeSync. Make sure Adaptive Sync is set to Automatic or Always in KDE Display Settings."
+    elif rep.vrr_capable == 0:
+        vc_level, vc_sum = "error", "Not capable (0) — VRR blocked"
+        vc_means = (
+            "The Linux kernel is blocking VRR, so your desktop will hide or disable the Adaptive Sync option. "
+            "Check the EDID Range & Flags row above AND run Deep Probe below to see whether the blocker is the EDID "
+            + ("or the monitor's DisplayPort DPCD flag." if is_dp else "or kernel/driver support.")
+        )
+    else:
+        vc_level = "warn"
+        vc_sum = "Unavailable" if rep.vrr_capable is None else f"Unknown ({rep.vrr_capable})"
+        vc_means = "Could not read the DRM vrr_capable property from this GPU connector."
+    items.append(
+        OverviewItem(
+            key="vrr_capable",
+            section="basic",
+            level=vc_level,
+            label="Kernel DRM vrr_capable",
+            summary=vc_sum,
+            what_it_is="The final yes/no flag the GPU driver exposes to KDE/Gamescope saying whether VRR can be enabled.",
+            what_it_means=vc_means,
+        )
+    )
+
+    if rep.kde_vrr_policy:
+        pol = _md_safe(rep.kde_vrr_policy)
+        if rep.kde_vrr_policy == "Never":
+            kp_level, kp_sum = "warn", "Never (turned off in KDE)"
+            kp_means = (
+                "Even once the kernel reports vrr_capable=1, KDE won't activate FreeSync while this is set to 'Never'. "
+                "Open Display Settings → Adaptive Sync and pick Automatic or Always."
+            )
+        else:
+            kp_level, kp_sum = "ok", pol
+            kp_means = (
+                f"KDE Plasma Adaptive Sync is set to '{pol}'. "
+                "'Automatic' enables VRR in fullscreen games/apps; 'Always' enables it on the desktop too."
+            )
+        items.append(
+            OverviewItem(
+                key="kde_policy",
+                section="basic",
+                level=kp_level,
+                label="KDE Adaptive Sync Policy",
+                summary=kp_sum,
+                what_it_is="Reads your current KDE Plasma Adaptive Sync setting (Never / Automatic / Always).",
+                what_it_means=kp_means,
+            )
+        )
+
+    # --- Section 2: Deep Probe Checks (require pkexec password, read-only) ---
+    if not rep.probe_executed:
+        items.append(
+            OverviewItem(
+                key="probe_vrr_range",
+                section="probe",
+                level="pending",
+                label="Kernel debugfs vrr_range",
+                summary="Needs Deep Probe",
+                what_it_is="Reads the exact min–max Hz range the GPU driver actually accepted for VRR from root-only debugfs.",
+                what_it_means=(
+                    "Not checked yet. Click 'Deep Probe DPCD / debugfs' above (read-only, asks for your password once) "
+                    "to see whether the kernel accepted your monitor's Hz range or rejected it as 0-0 Hz."
+                ),
+            )
+        )
+        items.append(
+            OverviewItem(
+                key="probe_dpcd_base",
+                section="probe",
+                level="pending",
+                label="DPCD 0x00007 (IGNORE_MSA_TIMING_PARAM)",
+                summary="Needs Deep Probe",
+                what_it_is="Reads DisplayPort receiver capability byte 0x00007 over the cable to check whether your monitor allows variable blanking (Adaptive-Sync).",
+                what_it_means=(
+                    "Not checked yet. Click 'Deep Probe DPCD / debugfs' above (read-only, asks for your password once) "
+                    "to check whether FreeSync/Adaptive-Sync is actually switched on in your monitor's OSD."
+                ),
+            )
+        )
+        items.append(
+            OverviewItem(
+                key="probe_dpcd_ext",
+                section="probe",
+                level="pending",
+                label="DPCD 0x02207 (Extended Cap)",
+                summary="Needs Deep Probe",
+                what_it_is="Reads the optional DP 1.3+ extended Adaptive-Sync flag at DPCD 0x02207 (only when the monitor sets DPCD 0x0000E bit 7).",
+                what_it_means=(
+                    "Not checked yet. Click 'Deep Probe DPCD / debugfs' above to check this alongside DPCD 0x00007."
+                ),
+            )
+        )
+    else:
+        cached_suffix = " Cached from prior run — re-run Deep Probe after OSD/cable changes." if rep.probe_cached else ""
+        if rep.vrr_range_min is not None and rep.vrr_range_max is not None:
+            if rep.vrr_range_max > rep.vrr_range_min:
+                vr_level, vr_sum = "ok", f"{rep.vrr_range_min}–{rep.vrr_range_max} Hz"
+                vr_means = (
+                    f"The kernel accepted {rep.vrr_range_min}–{rep.vrr_range_max} Hz for VRR! "
+                    + (
+                        "If vrr_capable is still 0, the blocker on DisplayPort is usually DPCD 0x00007 below rather than the EDID."
+                        if is_dp
+                        else "If vrr_capable is still 0, check driver/display VRR support and OSD settings."
+                    )
+                    + cached_suffix
+                )
+            else:
+                vr_level, vr_sum = "error", f"{rep.vrr_range_min}–{rep.vrr_range_max} Hz (rejected)"
+                vr_means = (
+                    "The kernel rejected the monitor's EDID range (yielding 0-0 Hz). "
+                    "Usually this is caused by EDID range->flags being 0x00 (Default GTF) instead of 0x01 (Range Limits Only)."
+                    f"{cached_suffix}"
+                )
+        else:
+            vr_level, vr_sum = "warn", "Unavailable"
+            vr_means = (
+                "Could not read debugfs vrr_range for this connector (may be unsupported by this driver or kernel config)."
+                f"{cached_suffix}"
+            )
+        items.append(
+            OverviewItem(
+                key="probe_vrr_range",
+                section="probe",
+                level=vr_level,
+                label="Kernel debugfs vrr_range",
+                summary=vr_sum,
+                what_it_is="Reads the exact min–max Hz range the GPU driver actually accepted for VRR from root-only debugfs.",
+                what_it_means=vr_means,
+            )
+        )
+
+        rev_txt = f" (DPCD rev 0x{rep.dpcd_rev:02x})" if rep.dpcd_rev is not None else ""
+        if rep.dpcd_ignore_msa is True and rep.dpcd_max_downspread is not None:
+            db_level, db_sum = "ok", f"0x{rep.dpcd_max_downspread:02x} — ON{rev_txt}"
+            db_means = (
+                "Your monitor confirms over DisplayPort that Adaptive-Sync / variable blanking is enabled "
+                "(IGNORE_MSA_TIMING_PARAM=True)."
+                f"{cached_suffix}"
+            )
+        elif rep.dpcd_ignore_msa is False and rep.dpcd_max_downspread is not None:
+            db_level, db_sum = "error", f"0x{rep.dpcd_max_downspread:02x} — OFF{rev_txt}"
+            db_means = (
+                "Your monitor is telling the GPU that Adaptive-Sync is OFF (IGNORE_MSA_TIMING_PARAM=False). "
+                "An EDID patch cannot fix this. In your monitor OSD: enable/re-toggle FreeSync or Adaptive-Sync, "
+                "try DP 1.4 vs 1.2, disable PIP/PBP/MPRT/DSC conflicts, try another DP port/cable, and power-cycle the monitor."
+                f"{cached_suffix}"
+            )
+        else:
+            db_level = "warn" if rep.short_name.startswith("DP-") else "info"
+            db_sum = "Unavailable"
+            db_means = (
+                "No readable DisplayPort DPCD AUX device was found for this connector (normal on HDMI or if AUX access failed)."
+                f"{cached_suffix}"
+            )
+        items.append(
+            OverviewItem(
+                key="probe_dpcd_base",
+                section="probe",
+                level=db_level,
+                label="DPCD 0x00007 (IGNORE_MSA_TIMING_PARAM)",
+                summary=db_sum,
+                what_it_is="Reads DisplayPort receiver capability byte 0x00007 over the cable to check whether your monitor allows variable blanking (Adaptive-Sync).",
+                what_it_means=db_means,
+            )
+        )
+
+        if rep.dpcd_ext_ignore_msa is None:
+            if rep.dpcd_max_downspread is None:
+                de_level = "warn" if is_dp else "info"
+                de_sum = "Unavailable"
+                de_means = (
+                    "Base DPCD could not be read, so extended cap 0x02207 could not be checked "
+                    "(normal on HDMI or if AUX access failed)."
+                    f"{cached_suffix}"
+                )
+            else:
+                de_level, de_sum = "info", "Not advertised (normal on DP 1.2)"
+                de_means = (
+                    "The monitor did not set DPCD 0x0000E bit 7 (extended receiver capabilities present), "
+                    "so 0x02207 is not used. That's completely normal on DP 1.2 monitors."
+                    f"{cached_suffix}"
+                )
+        elif rep.dpcd_ignore_msa is not None and rep.dpcd_ext_ignore_msa != rep.dpcd_ignore_msa:
+            de_level = "warn"
+            de_sum = f"{'ON' if rep.dpcd_ext_ignore_msa else 'OFF'} (disagrees with 0x00007)"
+            de_means = (
+                f"Extended cap 0x02207 reports IGNORE_MSA_TIMING_PARAM={rep.dpcd_ext_ignore_msa}, "
+                f"while base DPCD 0x00007 reports {rep.dpcd_ignore_msa}. "
+                "This can happen with unusual monitor firmware; check OSD DP version / Adaptive-Sync settings."
+                f"{cached_suffix}"
+            )
+        elif rep.dpcd_ext_ignore_msa is True:
+            de_level, de_sum = "ok", "ON"
+            de_means = f"Extended DPCD cap 0x02207 reports Adaptive-Sync is ON.{cached_suffix}"
+        else:
+            de_level, de_sum = "error", "OFF"
+            de_means = (
+                "Extended DPCD cap 0x02207 reports Adaptive-Sync is OFF. "
+                "Check your monitor's FreeSync / Adaptive-Sync OSD setting."
+                f"{cached_suffix}"
+            )
+        items.append(
+            OverviewItem(
+                key="probe_dpcd_ext",
+                section="probe",
+                level=de_level,
+                label="DPCD 0x02207 (Extended Cap)",
+                summary=de_sum,
+                what_it_is="Reads the optional DP 1.3+ extended Adaptive-Sync flag at DPCD 0x02207 (only when the monitor sets DPCD 0x0000E bit 7).",
+                what_it_means=de_means,
+            )
+        )
+
+    return items
+
+
 def scan_connectors() -> list[ConnectorReport]:
     """Scan all connected DRM display connectors read-only (no root required)."""
     drm_root = Path("/sys/class/drm")
@@ -895,7 +1317,7 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
                 lines.append(
                     f"- **DPCD `0x02207` (ext):** `IGNORE_MSA_TIMING_PARAM={rep.dpcd_ext_ignore_msa}`"
                 )
-        if rep.kde_vrr_policy is not None:
+        if rep.kde_vrr_policy:
             lines.append(f"- **KDE `vrrPolicy`:** `{_md_safe(rep.kde_vrr_policy)}`")
         if rep.edid:
             e = rep.edid
