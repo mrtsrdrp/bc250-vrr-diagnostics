@@ -118,7 +118,7 @@ QPushButton#PrimaryBtn {
     color: #ffffff;
     border: none;
     border-radius: 7px;
-    padding: 8px 16px;
+    padding: 6px 13px;
     font-weight: 600;
 }
 QPushButton#PrimaryBtn:hover {
@@ -131,7 +131,7 @@ QPushButton#PrimaryBtn:disabled {
 QPushButton#SecondaryBtn {
     border: 1px solid rgba(148, 163, 184, 0.35);
     border-radius: 7px;
-    padding: 7px 14px;
+    padding: 5px 12px;
 }
 QPushButton#SecondaryBtn:hover {
     background-color: rgba(148, 163, 184, 0.14);
@@ -160,10 +160,10 @@ QPushButton#InfoBtn:hover {
 }
 QTabWidget::pane {
     border: none;
-    margin-top: 6px;
+    margin-top: 3px;
 }
 QTabBar::tab {
-    padding: 8px 18px;
+    padding: 6px 15px;
     border: none;
     border-bottom: 2px solid transparent;
     font-weight: 600;
@@ -171,12 +171,59 @@ QTabBar::tab {
 QTabBar::tab:selected {
     border-bottom: 2px solid #14b8a6;
 }
+QScrollArea#ChecksScroll {
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 10px;
+    background-color: rgba(148, 163, 184, 0.03);
+}
 QScrollArea {
     border: none;
     background: transparent;
 }
 QScrollArea > QWidget > QWidget {
     background: transparent;
+}
+QScrollBar:vertical {
+    border: none;
+    background: rgba(148, 163, 184, 0.14);
+    width: 12px;
+    margin: 3px 1px 3px 1px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical {
+    background: rgba(148, 163, 184, 0.65);
+    min-height: 28px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #14b8a6;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+}
+QScrollBar:horizontal {
+    border: none;
+    background: rgba(148, 163, 184, 0.14);
+    height: 10px;
+    margin: 1px 3px 1px 3px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal {
+    background: rgba(148, 163, 184, 0.65);
+    min-width: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #14b8a6;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
 }
 QPlainTextEdit#ReportBox {
     border: 1px solid rgba(148, 163, 184, 0.28);
@@ -508,27 +555,29 @@ def _make_stat_tile(title: str, value: str) -> QFrame:
     tile = QFrame()
     tile.setObjectName("StatTile")
     tile.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    lay = QVBoxLayout(tile)
-    lay.setContentsMargins(12, 8, 12, 8)
-    lay.setSpacing(2)
+    lay = QHBoxLayout(tile)
+    lay.setContentsMargins(10, 5, 10, 5)
+    lay.setSpacing(6)
     lbl_t = QLabel(title.upper())
-    lbl_t.setStyleSheet("font-size: 10px; letter-spacing: 0.6px; color: #94a3b8;")
+    lbl_t.setTextFormat(Qt.TextFormat.PlainText)
+    lbl_t.setStyleSheet("font-size: 10px; letter-spacing: 0.5px; color: #94a3b8; font-weight: 600;")
     lbl_v = QLabel(value)
     lbl_v.setTextFormat(Qt.TextFormat.PlainText)
-    lbl_v.setStyleSheet("font-size: 13px; font-weight: 700;")
+    lbl_v.setStyleSheet("font-size: 12px; font-weight: 700;")
     lay.addWidget(lbl_t)
     lay.addWidget(lbl_v)
+    lay.addStretch(1)
     return tile
 
 
 def _make_section_header(title: str, pill_text: str = "", pill_color: str = "#94a3b8") -> QWidget:
     row = QWidget()
     lay = QHBoxLayout(row)
-    lay.setContentsMargins(2, 6, 2, 2)
+    lay.setContentsMargins(2, 4, 2, 1)
     lay.setSpacing(8)
     lbl = QLabel(title.upper())
     lbl.setTextFormat(Qt.TextFormat.PlainText)
-    lbl.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.7px; color: #94a3b8;")
+    lbl.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #94a3b8;")
     lay.addWidget(lbl)
     lay.addStretch(1)
     if pill_text:
@@ -547,25 +596,27 @@ def _make_overview_row(parent: QWidget, item: OverviewItem) -> QFrame:
     card = QFrame()
     card.setObjectName("FindingCard")
     lay = QHBoxLayout(card)
-    lay.setContentsMargins(12, 8, 10, 8)
+    lay.setContentsMargins(8, 3, 8, 3)
     lay.setSpacing(10)
 
     badge = QLabel(badge_text)
     badge.setTextFormat(Qt.TextFormat.PlainText)
     badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    badge.setFixedWidth(56)
+    badge.setFixedWidth(50)
     badge.setStyleSheet(
         f"color: {color}; background-color: {bg}; border: 1px solid {color}; "
-        "border-radius: 5px; padding: 2px 4px; font-size: 10px; font-weight: 700;"
+        "border-radius: 5px; padding: 1px 3px; font-size: 10px; font-weight: 700;"
     )
     lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
-    text_col = QVBoxLayout()
-    text_col.setContentsMargins(0, 0, 0, 0)
-    text_col.setSpacing(1)
     lbl_name = QLabel(item.label)
     lbl_name.setTextFormat(Qt.TextFormat.PlainText)
-    lbl_name.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8;")
+    lbl_name.setMinimumWidth(296)
+    lbl_name.setMaximumWidth(320)
+    lbl_name.setWordWrap(True)
+    lbl_name.setStyleSheet("font-size: 12px; font-weight: 600;")
+    lay.addWidget(lbl_name, 0, Qt.AlignmentFlag.AlignVCenter)
+
     lbl_val = QLabel(item.summary)
     lbl_val.setTextFormat(Qt.TextFormat.PlainText)
     lbl_val.setWordWrap(True)
@@ -574,9 +625,7 @@ def _make_overview_row(parent: QWidget, item: OverviewItem) -> QFrame:
         lbl_val.setStyleSheet("font-size: 12px; color: #94a3b8; font-style: italic;")
     else:
         lbl_val.setStyleSheet("font-size: 12px;")
-    text_col.addWidget(lbl_name)
-    text_col.addWidget(lbl_val)
-    lay.addLayout(text_col, 1)
+    lay.addWidget(lbl_val, 1, Qt.AlignmentFlag.AlignVCenter)
 
     detail_text = f"What this checks:\n{item.what_it_is}\n\nWhat your result means:\n{item.what_it_means}"
     info_btn = QPushButton("i")
@@ -653,8 +702,8 @@ class VrrDoctorWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_DISPLAY_NAME}  v{__version__}")
-        self.setMinimumSize(860, 640)
-        self.resize(1000, 720)
+        self.setMinimumSize(920, 620)
+        self.resize(1060, 780)
         self.app_icon = _find_app_icon()
         if not self.app_icon.isNull():
             self.setWindowIcon(self.app_icon)
@@ -674,36 +723,40 @@ class VrrDoctorWindow(QMainWindow):
         root = QWidget()
         root.setStyleSheet(_STYLESHEET)
         main_lay = QVBoxLayout(root)
-        main_lay.setContentsMargins(16, 16, 16, 12)
-        main_lay.setSpacing(12)
+        main_lay.setContentsMargins(12, 10, 12, 8)
+        main_lay.setSpacing(8)
 
-        # --- Hero Header Card ---
+        # --- Hero Header Card (single-line compact layout) ---
         hero = QFrame()
         hero.setObjectName("HeroCard")
         hero_lay = QHBoxLayout(hero)
-        hero_lay.setContentsMargins(16, 14, 16, 14)
-        hero_lay.setSpacing(14)
+        hero_lay.setContentsMargins(12, 8, 12, 8)
+        hero_lay.setSpacing(10)
 
         icon_lbl = QLabel()
         if not self.app_icon.isNull():
-            icon_lbl.setPixmap(self.app_icon.pixmap(QSize(52, 52)))
+            icon_lbl.setPixmap(self.app_icon.pixmap(QSize(34, 34)))
         hero_lay.addWidget(icon_lbl)
 
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
         title_lbl = QLabel(APP_DISPLAY_NAME)
-        title_lbl.setStyleSheet("font-size: 19px; font-weight: 700;")
-        subtitle_lbl = QLabel(
-            "Read-only FreeSync / VRR inspector and safe 2-byte EDID range-flag patcher"
-        )
+        title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        title_lbl.setStyleSheet("font-size: 16px; font-weight: 700;")
+        hero_lay.addWidget(title_lbl)
+
+        sep_lbl = QLabel("·")
+        sep_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        sep_lbl.setStyleSheet("font-size: 14px; color: #64748b; font-weight: 700;")
+        hero_lay.addWidget(sep_lbl)
+
+        subtitle_lbl = QLabel("Read-only FreeSync / VRR inspector & safe 2-byte EDID patcher")
+        subtitle_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        subtitle_lbl.setWordWrap(True)
         subtitle_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
-        title_col.addWidget(title_lbl)
-        title_col.addWidget(subtitle_lbl)
-        hero_lay.addLayout(title_col, 1)
+        hero_lay.addWidget(subtitle_lbl, 1)
 
         self.status_pill = QLabel("SCANNING")
         self.status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_pill.setMinimumWidth(128)
+        self.status_pill.setMinimumWidth(116)
         hero_lay.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         main_lay.addWidget(hero)
 
@@ -770,19 +823,20 @@ class VrrDoctorWindow(QMainWindow):
         # Tab 1: Overview & Fix
         tab_overview = QWidget()
         ov_lay = QVBoxLayout(tab_overview)
-        ov_lay.setContentsMargins(0, 6, 0, 0)
-        ov_lay.setSpacing(10)
+        ov_lay.setContentsMargins(0, 4, 0, 0)
+        ov_lay.setSpacing(6)
 
         self.stats_row = QHBoxLayout()
-        self.stats_row.setSpacing(8)
+        self.stats_row.setSpacing(6)
         ov_lay.addLayout(self.stats_row)
 
         scroll = QScrollArea()
+        scroll.setObjectName("ChecksScroll")
         scroll.setWidgetResizable(True)
         self.findings_container = QWidget()
         self.findings_lay = QVBoxLayout(self.findings_container)
-        self.findings_lay.setContentsMargins(0, 2, 4, 2)
-        self.findings_lay.setSpacing(7)
+        self.findings_lay.setContentsMargins(8, 5, 8, 5)
+        self.findings_lay.setSpacing(3)
         scroll.setWidget(self.findings_container)
         ov_lay.addWidget(scroll, 1)
 
@@ -790,11 +844,24 @@ class VrrDoctorWindow(QMainWindow):
         self.help_banner = QFrame()
         self.help_banner.setObjectName("HelpBanner")
         hb_lay = QVBoxLayout(self.help_banner)
-        hb_lay.setContentsMargins(14, 10, 14, 10)
-        hb_lay.setSpacing(8)
+        hb_lay.setContentsMargins(12, 7, 12, 7)
+        hb_lay.setSpacing(4)
+        hb_top = QHBoxLayout()
+        hb_top.setSpacing(8)
         self.hb_title = QLabel("Couldn't fix this setup automatically")
         self.hb_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.hb_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self.hb_title.setStyleSheet("font-size: 12px; font-weight: 700;")
+        hb_top.addWidget(self.hb_title, 1)
+        self.btn_help_github = QPushButton("Copy && Report on GitHub")
+        self.btn_help_github.setObjectName("SecondaryBtn")
+        self.btn_help_github.clicked.connect(self.copy_and_open_github)
+        hb_top.addWidget(self.btn_help_github)
+        self.btn_help_reddit = QPushButton("Copy && Open Reddit Thread")
+        self.btn_help_reddit.setObjectName("SecondaryBtn")
+        self.btn_help_reddit.clicked.connect(self.copy_and_open_reddit)
+        hb_top.addWidget(self.btn_help_reddit)
+        hb_top.addWidget(_make_info_btn(self, "feedback"))
+        hb_lay.addLayout(hb_top)
         self.hb_msg = QLabel(
             "This display does not match the safe 2-byte EDID range-flag patch. "
             "If FreeSync/VRR is turned on in your monitor OSD, please share the sanitized report "
@@ -802,22 +869,8 @@ class VrrDoctorWindow(QMainWindow):
         )
         self.hb_msg.setTextFormat(Qt.TextFormat.PlainText)
         self.hb_msg.setWordWrap(True)
-        self.hb_msg.setStyleSheet("font-size: 12px;")
-        hb_lay.addWidget(self.hb_title)
+        self.hb_msg.setStyleSheet("font-size: 11px;")
         hb_lay.addWidget(self.hb_msg)
-        hb_btns = QHBoxLayout()
-        hb_btns.setSpacing(10)
-        self.btn_help_github = QPushButton("Copy && Report on GitHub")
-        self.btn_help_github.setObjectName("SecondaryBtn")
-        self.btn_help_github.clicked.connect(self.copy_and_open_github)
-        hb_btns.addWidget(self.btn_help_github)
-        self.btn_help_reddit = QPushButton("Copy && Open Reddit Thread")
-        self.btn_help_reddit.setObjectName("SecondaryBtn")
-        self.btn_help_reddit.clicked.connect(self.copy_and_open_reddit)
-        hb_btns.addWidget(self.btn_help_reddit)
-        hb_btns.addWidget(_make_info_btn(self, "feedback"))
-        hb_btns.addStretch(1)
-        hb_lay.addLayout(hb_btns)
         self.help_banner.setVisible(False)
         ov_lay.addWidget(self.help_banner)
 
@@ -825,8 +878,8 @@ class VrrDoctorWindow(QMainWindow):
         action_card = QFrame()
         action_card.setObjectName("SectionCard")
         act_lay = QVBoxLayout(action_card)
-        act_lay.setContentsMargins(14, 12, 14, 12)
-        act_lay.setSpacing(8)
+        act_lay.setContentsMargins(12, 8, 12, 8)
+        act_lay.setSpacing(6)
 
         self.patch_status_lbl = QLabel("")
         self.patch_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
