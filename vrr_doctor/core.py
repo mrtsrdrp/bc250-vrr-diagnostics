@@ -547,12 +547,18 @@ def scan_system() -> SystemInfo:
 
 
 def _detect_connector_driver(conn_dir: Path) -> Optional[str]:
-    drv_link = conn_dir / "device" / "driver"
-    try:
-        if drv_link.exists():
-            return _md_safe(drv_link.resolve().name) or None
-    except OSError:
-        return None
+    # Standard Linux DRM sysfs: cardN-DP-1/device -> cardN -> device (PCI/platform) -> driver
+    for drv_link in (
+        conn_dir / "device" / "device" / "driver",
+        conn_dir / "device" / "driver",
+    ):
+        try:
+            if drv_link.exists():
+                name = _md_safe(drv_link.resolve().name)
+                if name:
+                    return name
+        except OSError:
+            continue
     return None
 
 
@@ -635,11 +641,31 @@ def _build_findings(rep: ConnectorReport) -> list[tuple[str, str]]:
             ("ok", f"DPCD 0x00007=0x{rep.dpcd_max_downspread:02x}: IGNORE_MSA_TIMING_PARAM is ON.")
         )
     elif rep.dpcd_ignore_msa is False and rep.dpcd_max_downspread is not None:
+        extra = ""
+        if rep.vrr_range_min is not None and rep.vrr_range_max is not None and rep.vrr_range_max > rep.vrr_range_min:
+            extra = (
+                f" EDID range ({rep.vrr_range_min}-{rep.vrr_range_max} Hz) is already accepted by the kernel, "
+                "so an EDID patch cannot fix this."
+            )
         findings.append(
             (
                 "error",
                 f"DPCD 0x00007=0x{rep.dpcd_max_downspread:02x}: IGNORE_MSA_TIMING_PARAM is OFF. "
-                "Enable FreeSync/Adaptive-Sync in the monitor OSD.",
+                "Check monitor OSD: enable/re-toggle FreeSync/Adaptive-Sync, try DP 1.4 vs 1.2, "
+                "disable PIP/PBP/MPRT/DSC conflicts, try another DP port/cable, and power-cycle the monitor."
+                f"{extra}",
+            )
+        )
+    if (
+        rep.dpcd_ext_ignore_msa is not None
+        and rep.dpcd_ignore_msa is not None
+        and rep.dpcd_ext_ignore_msa != rep.dpcd_ignore_msa
+    ):
+        findings.append(
+            (
+                "warn",
+                f"DPCD extended cap 0x02207 disagrees with 0x00007 "
+                f"(0x02207 IGNORE_MSA_TIMING_PARAM={rep.dpcd_ext_ignore_msa}).",
             )
         )
 
@@ -743,19 +769,23 @@ def scan_connectors() -> list[ConnectorReport]:
     return reports
 
 
+def _is_byte(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 0xFF
+
+
 def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> None:
     """Attach optional elevated debugfs/DPCD probe results to a ConnectorReport."""
     rep.probe_executed = True
     if "vrr_range_min" in probe_json and "vrr_range_max" in probe_json:
         rep.vrr_range_min = probe_json["vrr_range_min"]
         rep.vrr_range_max = probe_json["vrr_range_max"]
-    if "dpcd_rev" in probe_json:
+    if "dpcd_rev" in probe_json and _is_byte(probe_json["dpcd_rev"]):
         rep.dpcd_rev = probe_json["dpcd_rev"]
-    if "dpcd_max_downspread" in probe_json and probe_json["dpcd_max_downspread"] is not None:
+    if "dpcd_max_downspread" in probe_json and _is_byte(probe_json["dpcd_max_downspread"]):
         val = probe_json["dpcd_max_downspread"]
         rep.dpcd_max_downspread = val
         rep.dpcd_ignore_msa = bool(val & 0x40)
-    if "dpcd_ext_max_downspread" in probe_json and probe_json["dpcd_ext_max_downspread"] is not None:
+    if "dpcd_ext_max_downspread" in probe_json and _is_byte(probe_json["dpcd_ext_max_downspread"]):
         val = probe_json["dpcd_ext_max_downspread"]
         rep.dpcd_ext_ignore_msa = bool(val & 0x40)
     rep.findings = _build_findings(rep)
@@ -807,6 +837,8 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
                 lines.append(f"- **Debugfs `vrr_range`:** `{rep.vrr_range_min}-{rep.vrr_range_max} Hz`")
             else:
                 lines.append("- **Debugfs `vrr_range`:** `unavailable`")
+            if rep.dpcd_rev is not None:
+                lines.append(f"- **DPCD rev (`0x00000`):** `0x{rep.dpcd_rev:02x}`")
             if rep.dpcd_max_downspread is not None:
                 lines.append(
                     f"- **DPCD `0x00007`:** `0x{rep.dpcd_max_downspread:02x}` "
@@ -814,6 +846,10 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
                 )
             else:
                 lines.append("- **DPCD `0x00007`:** `unavailable`")
+            if rep.dpcd_ext_ignore_msa is not None:
+                lines.append(
+                    f"- **DPCD `0x02207` (ext):** `IGNORE_MSA_TIMING_PARAM={rep.dpcd_ext_ignore_msa}`"
+                )
         if rep.kde_vrr_policy is not None:
             lines.append(f"- **KDE `vrrPolicy`:** `{_md_safe(rep.kde_vrr_policy)}`")
         if rep.edid:

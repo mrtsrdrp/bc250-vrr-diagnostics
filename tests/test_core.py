@@ -187,10 +187,12 @@ class TestVrrDoctorCore(unittest.TestCase):
         self.assertIn("**Extension blocks:** `none`", md)
 
         # After probe runs with missing values, report marks them unavailable explicitly
-        apply_privileged_probe(rep, {})
+        apply_privileged_probe(rep, {"dpcd_rev": True, "dpcd_max_downspread": 300})
         md_unavail = build_sanitized_report(sys_info, [rep])
         self.assertIn("**Debugfs `vrr_range`:** `unavailable`", md_unavail)
         self.assertIn("**DPCD `0x00007`:** `unavailable`", md_unavail)
+        self.assertNotIn("DPCD rev (`0x00000`)", md_unavail)
+        self.assertNotIn("DPCD `0x02207`", md_unavail)
 
         # After probe runs with values, report prints exact values
         apply_privileged_probe(
@@ -200,13 +202,41 @@ class TestVrrDoctorCore(unittest.TestCase):
                 "vrr_range_max": 165,
                 "dpcd_rev": 0x12,
                 "dpcd_max_downspread": 0xC0,
-                "dpcd_ignore_msa": True,
-                "dpcd_ext_ignore_msa": True,
+                "dpcd_ext_max_downspread": 0xC0,
             },
         )
         md_probed = build_sanitized_report(sys_info, [rep])
         self.assertIn("**Debugfs `vrr_range`:** `48-165 Hz`", md_probed)
+        self.assertIn("**DPCD rev (`0x00000`):** `0x12`", md_probed)
         self.assertIn("**DPCD `0x00007`:** `0xc0` (`IGNORE_MSA_TIMING_PARAM=True`)", md_probed)
+        self.assertIn("**DPCD `0x02207` (ext):** `IGNORE_MSA_TIMING_PARAM=True`", md_probed)
+
+        # DPCD 0x00007=0x80 with valid vrr_range explains it is not an EDID bug, and warns if 0x02207 differs
+        apply_privileged_probe(
+            rep,
+            {
+                "vrr_range_min": 48,
+                "vrr_range_max": 165,
+                "dpcd_rev": 0x14,
+                "dpcd_max_downspread": 0x80,
+                "dpcd_ext_max_downspread": 0xC0,
+            },
+        )
+        md_dpcd = build_sanitized_report(sys_info, [rep])
+        self.assertIn("EDID range (48-165 Hz) is already accepted by the kernel", md_dpcd)
+        self.assertIn("DPCD extended cap 0x02207 disagrees with 0x00007", md_dpcd)
+
+        # When vrr_range is 0-0 and 0x02207 is absent/matches, omit "already accepted" sentence
+        rep.dpcd_ext_ignore_msa = None
+        apply_privileged_probe(rep, {"vrr_range_min": 0, "vrr_range_max": 0, "dpcd_max_downspread": 0x80})
+        md_zero = build_sanitized_report(sys_info, [rep])
+        self.assertNotIn("already accepted by the kernel", md_zero)
+        self.assertNotIn("disagrees with 0x00007", md_zero)
+
+        # Reverse disagreement: 0x00007=0xC0 (True) vs 0x02207=0x00 (False)
+        apply_privileged_probe(rep, {"dpcd_max_downspread": 0xC0, "dpcd_ext_max_downspread": 0x00})
+        md_rev = build_sanitized_report(sys_info, [rep])
+        self.assertIn("0x02207 IGNORE_MSA_TIMING_PARAM=False", md_rev)
 
     def test_analyze_edid_records_extension_blocks(self) -> None:
         base = bytearray(_make_synthetic_edid())
@@ -264,9 +294,22 @@ class TestVrrDoctorCore(unittest.TestCase):
             (conn_dir / "device").mkdir(parents=True)
             self.assertIsNone(_detect_connector_driver(conn_dir))
 
+            # Fallback layout: cardN-DP-1/device/driver
             fake_drv = Path(td) / "bus" / "drivers" / "amdgpu"
             fake_drv.mkdir(parents=True)
             os.symlink(fake_drv, conn_dir / "device" / "driver")
+            self.assertEqual(_detect_connector_driver(conn_dir), "amdgpu")
+
+            # Standard Linux DRM layout: cardN-DP-1/device/device/driver takes priority over device/driver
+            (conn_dir / "device" / "device").mkdir(parents=True)
+            fake_xe = Path(td) / "bus" / "drivers" / "xe"
+            fake_xe.mkdir(parents=True)
+            os.symlink(fake_xe, conn_dir / "device" / "device" / "driver")
+            self.assertEqual(_detect_connector_driver(conn_dir), "xe")
+
+            # Broken device/device/driver symlink falls back cleanly to device/driver
+            (conn_dir / "device" / "device" / "driver").unlink()
+            os.symlink(Path(td) / "does-not-exist", conn_dir / "device" / "device" / "driver")
             self.assertEqual(_detect_connector_driver(conn_dir), "amdgpu")
 
         # Verify False renders `no` and non-prefix tokens do not match

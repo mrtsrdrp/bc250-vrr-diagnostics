@@ -735,9 +735,9 @@ class VrrDoctorWindow(QMainWindow):
         hb_lay = QVBoxLayout(self.help_banner)
         hb_lay.setContentsMargins(14, 10, 14, 10)
         hb_lay.setSpacing(8)
-        hb_title = QLabel("Couldn't fix this setup automatically")
-        hb_title.setTextFormat(Qt.TextFormat.PlainText)
-        hb_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self.hb_title = QLabel("Couldn't fix this setup automatically")
+        self.hb_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.hb_title.setStyleSheet("font-size: 13px; font-weight: 700;")
         self.hb_msg = QLabel(
             "This display does not match the safe 2-byte EDID range-flag patch. "
             "If FreeSync/VRR is turned on in your monitor OSD, please share the sanitized report "
@@ -746,7 +746,7 @@ class VrrDoctorWindow(QMainWindow):
         self.hb_msg.setTextFormat(Qt.TextFormat.PlainText)
         self.hb_msg.setWordWrap(True)
         self.hb_msg.setStyleSheet("font-size: 12px;")
-        hb_lay.addWidget(hb_title)
+        hb_lay.addWidget(self.hb_title)
         hb_lay.addWidget(self.hb_msg)
         hb_btns = QHBoxLayout()
         hb_btns.setSpacing(10)
@@ -1069,13 +1069,44 @@ class VrrDoctorWindow(QMainWindow):
             self.help_banner.setVisible(False)
         else:
             self._set_pill("CHECK NEEDED", "#ef4444", "rgba(239, 68, 68, 0.16)")
-            if rep.edid is None:
+            if rep.dpcd_ignore_msa is False and rep.dpcd_max_downspread is not None:
+                range_ok = (
+                    rep.vrr_range_min is not None
+                    and rep.vrr_range_max is not None
+                    and rep.vrr_range_max > rep.vrr_range_min
+                )
+                if range_ok:
+                    self.hb_title.setText("Blocked by monitor DPCD (not an EDID bug)")
+                    lead = (
+                        f"Your monitor reports DPCD 0x00007=0x{rep.dpcd_max_downspread:02x} "
+                        "(IGNORE_MSA_TIMING_PARAM=False). Your EDID range is already accepted by the kernel, "
+                        "and an EDID patch cannot fix this."
+                    )
+                else:
+                    self.hb_title.setText("Monitor DPCD blocks Adaptive-Sync")
+                    lead = (
+                        f"Your monitor reports DPCD 0x00007=0x{rep.dpcd_max_downspread:02x} "
+                        "(IGNORE_MSA_TIMING_PARAM=False); an EDID patch alone cannot fix this."
+                    )
+                ext_note = (
+                    " Note: extended cap 0x02207 reports True — see findings below."
+                    if rep.dpcd_ext_ignore_msa is True
+                    else ""
+                )
+                self.hb_msg.setText(
+                    f"{lead} In your monitor OSD, try toggling FreeSync/Adaptive-Sync OFF→ON, switching "
+                    "DP 1.4 vs 1.2, turning off PIP/PBP or MPRT/DSC conflicts, testing another "
+                    f"DP port/cable, and power-cycling the monitor.{ext_note} Still stuck? Share your report below."
+                )
+            elif rep.edid is None:
+                self.hb_title.setText("Couldn't fix this setup automatically")
                 self.hb_msg.setText(
                     "This display's EDID could not be read, so automatic patching is unavailable. "
                     "If FreeSync/VRR is turned on in your monitor OSD, please share the sanitized report "
                     "on GitHub or in the Reddit thread comments so this case can be investigated."
                 )
             else:
+                self.hb_title.setText("Couldn't fix this setup automatically")
                 self.hb_msg.setText(
                     "This display does not match the safe 2-byte EDID range-flag patch. "
                     "If FreeSync/VRR is turned on in your monitor OSD, please share the sanitized report "
