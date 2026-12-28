@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from . import __version__
 
@@ -29,7 +29,6 @@ _ALLOWED_HOSTS = frozenset({"api.github.com", "raw.githubusercontent.com", "gith
 _MAX_RESPONSE_BYTES = 65536
 _SEMVER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)\Z", re.ASCII)
 _INIT_VER_RE = re.compile(r'^__version__\s*=\s*(["\'])([0-9]+\.[0-9]+\.[0-9]+)\1\s*$', re.MULTILINE | re.ASCII)
-
 
 _MAX_NOTES_CHARS = 2000
 _TRUNC_SUFFIX = "\n… (truncated)"
@@ -50,6 +49,11 @@ _BIDI_CHARS = frozenset(
         "\u2069",
     }
 )
+
+
+def _emit(cb: Optional[Callable[[str], None]], msg: str) -> None:
+    if cb is not None:
+        cb(msg)
 
 
 def _sanitize_release_notes(raw_body: str) -> str:
@@ -88,6 +92,10 @@ def _validate_url(url: str) -> None:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https":
         raise ValueError(f"Refusing non-HTTPS URL: {url}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Refusing URL with userinfo: {url}")
+    if parsed.port not in (None, 443):
+        raise ValueError(f"Refusing non-default HTTPS port: {parsed.port!r}")
     if parsed.hostname not in _ALLOWED_HOSTS:
         raise ValueError(f"Refusing disallowed host: {parsed.hostname!r}")
 
@@ -95,7 +103,6 @@ def _validate_url(url: str) -> None:
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _validate_url(newurl)
-        # Bound drain of redirect body
         try:
             fp.read(4096)
         except OSError:
@@ -120,7 +127,11 @@ def _fetch_text(url: str, timeout: int = 10) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def check_for_updates(current_version: str = __version__, timeout: int = 10) -> UpdateCheckResult:
+def check_for_updates(
+    current_version: str = __version__,
+    timeout: int = 10,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> UpdateCheckResult:
     """Check GitHub once (HTTPS GET, zero PII) for a newer release or main version."""
     cur_tuple = parse_semver(current_version)
     if cur_tuple is None:
@@ -132,6 +143,7 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
     release_notes = ""
 
     # 1. Try latest formal GitHub Release
+    _emit(progress_cb, "Checking latest GitHub release…")
     try:
         payload = json.loads(_fetch_text(LATEST_RELEASE_URL, timeout=timeout))
         if isinstance(payload, dict):
@@ -154,6 +166,7 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
 
     # 2. Fallback to main branch __version__ if no release tag exists yet
     if latest_ver is None:
+        _emit(progress_cb, "No release found — checking main branch…")
         source = "main"
         target_ref = "main"
         init_txt = _fetch_text(RAW_INIT_URL, timeout=timeout)
@@ -183,11 +196,15 @@ def check_for_updates(current_version: str = __version__, timeout: int = 10) -> 
     )
 
 
-def perform_user_space_update(target_ref: str = "main", timeout: int = 120) -> str:
+def perform_user_space_update(
+    target_ref: str = "main",
+    timeout: int = 120,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> str:
     """Clone latest verified ref from GitHub into a temp dir and run user-space install.sh."""
     if os.geteuid() == 0:
         raise RuntimeError("Refusing to run user-space update as root.")
-    if target_ref != "main" and parse_semver(target_ref) is None:
+    if target_ref != "main" and _SEMVER_RE.match(target_ref) is None:
         raise ValueError(f"Invalid target ref: {target_ref!r}")
 
     git_exe = shutil.which("git")
@@ -203,6 +220,7 @@ def perform_user_space_update(target_ref: str = "main", timeout: int = 120) -> s
 
     with tempfile.TemporaryDirectory(prefix="bc250-vrr-update-") as td:
         clone_dir = Path(td) / "repo"
+        _emit(progress_cb, f"Downloading {target_ref} from GitHub…")
         subprocess.run(
             [
                 git_exe,
@@ -228,6 +246,7 @@ def perform_user_space_update(target_ref: str = "main", timeout: int = 120) -> s
         installer = clone_dir / "install.sh"
         if not installer.is_file() or installer.is_symlink():
             raise RuntimeError("Downloaded repository does not contain a valid regular install.sh.")
+        _emit(progress_cb, "Installing update (user-space, refreshing icons)…")
         proc = subprocess.run(
             [bash_exe, str(installer)],
             check=True,
@@ -235,4 +254,5 @@ def perform_user_space_update(target_ref: str = "main", timeout: int = 120) -> s
             capture_output=True,
             timeout=timeout,
         )
+        _emit(progress_cb, "Finalizing update…")
         return proc.stdout.strip()

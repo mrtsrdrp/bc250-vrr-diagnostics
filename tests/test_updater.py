@@ -23,6 +23,10 @@ class TestUpdater(unittest.TestCase):
             updater._fetch_text("http://api.github.com/repos/mrtsrdrp/bc250-vrr-diagnostics/releases/latest")
         with self.assertRaises(ValueError):
             updater._fetch_text("https://evil.example/version")
+        with self.assertRaises(ValueError):
+            updater._fetch_text("https://user:pass@api.github.com/repos/mrtsrdrp/bc250-vrr-diagnostics/releases/latest")
+        with self.assertRaises(ValueError):
+            updater._fetch_text("https://api.github.com:8443/repos/mrtsrdrp/bc250-vrr-diagnostics/releases/latest")
 
     def test_redirect_handler_rejects_downgrade(self) -> None:
         handler = updater._HttpsOnlyRedirectHandler()
@@ -105,6 +109,8 @@ class TestUpdater(unittest.TestCase):
         with patch.object(updater.os, "geteuid", return_value=1000):
             with self.assertRaises(ValueError):
                 updater.perform_user_space_update("bad;ref")
+            with self.assertRaises(ValueError):
+                updater.perform_user_space_update("v0.2.6\n")
 
 
 if __name__ == "__main__":

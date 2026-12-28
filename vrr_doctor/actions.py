@@ -6,11 +6,15 @@ import datetime
 import json
 import os
 import re
+import secrets
+import selectors
 import shlex
 import shutil
 import subprocess
+import time
+import unicodedata
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .core import ConnectorReport, SystemInfo, patch_edid_range_flag
 
@@ -18,6 +22,38 @@ _CARD_RE = re.compile(r"^card([0-9]+)\Z")
 _CONN_RE = re.compile(r"^[A-Za-z0-9]+-[A-Za-z0-9-]+\Z")
 _AUX_RE = re.compile(r"^/dev/drm_dp_aux[0-9]+\Z")
 _SAFE_STEM_RE = re.compile(r"[^a-z0-9]+")
+
+_MAX_STREAM_BYTES = 65536
+_MAX_LINE_BYTES = 512
+_STAGE_RATE_S = 0.05  # max ~20 Hz UI updates
+
+# Strip CSI, OSC, DCS, APC, PM, SOS, and stray ESC sequences
+_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+)
+_BIDI_AND_INVISIBLE = frozenset(
+    {
+        "\u00ad",
+        "\u061c",
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u200e",
+        "\u200f",
+        "\u2028",
+        "\u2029",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\ufeff",
+    }
+)
 
 STATE_ROOT = Path.home() / ".local" / "state" / "vrr-doctor"
 ETC_EDID_DIR = Path("/etc/firmware/edid")
@@ -52,6 +88,172 @@ _ROOT_READ_VALIDATE_EDID = (
     "            raise ValueError(f'Invalid EDID checksum in block {i}')\n"
     "    return data\n"
 )
+
+
+def _new_stage_prefix() -> str:
+    return f"@@STAGE:{secrets.token_hex(8)}:"
+
+
+def _clean_stage(text: str) -> str:
+    text = _ESCAPE_RE.sub("", text)
+    cleaned = "".join(
+        ch
+        for ch in text
+        if ch not in _BIDI_AND_INVISIBLE
+        and unicodedata.category(ch) != "Cf"
+        and (32 <= ord(ch) < 127 or ord(ch) >= 160)
+    ).strip()
+    return cleaned[:160]
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_with_progress(
+    cmd: list[str],
+    timeout: int,
+    progress_cb: Optional[Callable[[str], None]] = None,
+    stage_prefix: Optional[str] = None,
+) -> tuple[str, str]:
+    """Run a command with selector-based byte streaming, strict byte caps, and deadlock-free timeout.
+
+    Handles grandchildren that hold pipes open after deadline without hanging.
+    """
+    prefix_bytes = stage_prefix.encode("ascii") if stage_prefix else None
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout.fileno(), selectors.EVENT_READ, "stdout")
+    sel.register(proc.stderr.fileno(), selectors.EVENT_READ, "stderr")
+
+    deadline = time.monotonic() + timeout
+    out_buf = bytearray()
+    err_buf = bytearray()
+    pending_line = bytearray()
+    pending_overflow = False
+    last_emit_ts = 0.0
+    timed_out = False
+
+    def _emit_stage_line(raw_line: bytes) -> None:
+        nonlocal last_emit_ts
+        if progress_cb is None or prefix_bytes is None:
+            return
+        if not raw_line.startswith(prefix_bytes):
+            return
+        now = time.monotonic()
+        if now - last_emit_ts < _STAGE_RATE_S:
+            return
+        stage = _clean_stage(raw_line[len(prefix_bytes) :].decode("utf-8", errors="replace"))
+        if stage:
+            last_emit_ts = now
+            progress_cb(stage)
+
+    def _append_capped(buf: bytearray, chunk: bytes) -> None:
+        rem = _MAX_STREAM_BYTES - len(buf)
+        if rem > 0:
+            buf.extend(chunk[:rem])
+
+    def _handle_stdout(chunk: bytes) -> None:
+        nonlocal pending_overflow
+        if prefix_bytes is None:
+            _append_capped(out_buf, chunk)
+            return
+        for part in chunk.splitlines(keepends=True):
+            has_nl = part.endswith(b"\n")
+            if not pending_overflow:
+                if len(pending_line) + len(part) <= _MAX_LINE_BYTES:
+                    pending_line.extend(part)
+                else:
+                    # Flush oversized line straight into capped stdout (not a stage marker)
+                    _append_capped(out_buf, pending_line)
+                    pending_line.clear()
+                    _append_capped(out_buf, part)
+                    pending_overflow = not has_nl
+                    continue
+            else:
+                _append_capped(out_buf, part)
+                if has_nl:
+                    pending_overflow = False
+                continue
+
+            if has_nl:
+                line = bytes(pending_line)
+                pending_line.clear()
+                if line.startswith(prefix_bytes):
+                    _emit_stage_line(line)
+                else:
+                    _append_capped(out_buf, line)
+
+    try:
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _terminate_proc(proc)
+                break
+            events = sel.select(timeout=min(remaining, 0.25))
+            for key, _ in events:
+                fd = key.fileobj
+                assert isinstance(fd, int)
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    sel.unregister(fd)
+                    continue
+                if key.data == "stdout":
+                    _handle_stdout(chunk)
+                else:
+                    _append_capped(err_buf, chunk)
+        if not timed_out and pending_line:
+            line = bytes(pending_line)
+            pending_line.clear()
+            if prefix_bytes is not None and line.startswith(prefix_bytes):
+                _emit_stage_line(line)
+            else:
+                _append_capped(out_buf, line)
+    except BaseException:
+        _terminate_proc(proc)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        sel.close()
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+
+    stdout_text = out_buf.decode("utf-8", errors="replace")
+    stderr_text = err_buf.decode("utf-8", errors="replace")
+
+    if timed_out:
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        raise subprocess.TimeoutExpired(cmd, timeout, output=stdout_text, stderr=stderr_text)
+
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd, output=stdout_text, stderr=stderr_text)
+    return stdout_text, stderr_text
 
 
 def _validate_card_and_conn(card: str, short_name: str) -> tuple[str, str]:
@@ -112,16 +314,26 @@ def _write_private_file(path: Path, content: bytes, mode: int) -> None:
         raise
 
 
-def run_privileged_probe(rep: ConnectorReport, use_pkexec: bool = False) -> dict[str, Any]:
+def run_privileged_probe(
+    rep: ConnectorReport,
+    use_pkexec: bool = False,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
     """Read-only elevated probe for debugfs vrr_range and DPCD 0x00000/0x02200."""
     card_num, short_name = _validate_card_and_conn(rep.card, rep.short_name)
     aux_path = _validate_aux_path(rep.dp_aux_path)
     runner = _priv_runner(use_pkexec)
+    prefix = _new_stage_prefix()
+
+    if progress_cb is not None:
+        progress_cb("Waiting for administrator authorization…")
 
     probe_code = (
-        "import json, pathlib, re, sys\n"
-        "card_num, conn, aux = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "import json, os, pathlib, re, sys\n"
+        "card_num, conn, aux, pfx = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+        "def _st(m): print(pfx + m, flush=True)\n"
         "res = {}\n"
+        "_st('Reading debugfs vrr_range…')\n"
         "vrr = pathlib.Path(f'/sys/kernel/debug/dri/{card_num}/{conn}/vrr_range')\n"
         "if vrr.is_file():\n"
         "    txt = vrr.read_text(encoding='utf-8', errors='replace')\n"
@@ -131,26 +343,37 @@ def run_privileged_probe(rep: ConnectorReport, use_pkexec: bool = False) -> dict
         "        res['vrr_range_min'] = int(m_min.group(1))\n"
         "        res['vrr_range_max'] = int(m_max.group(1))\n"
         "if aux and pathlib.Path(aux).exists():\n"
+        "    _st('Reading DisplayPort DPCD registers…')\n"
         "    try:\n"
-        "        with open(aux, 'rb') as f:\n"
-        "            b0 = f.read(16)\n"
-        "            if len(b0) >= 8:\n"
-        "                res['dpcd_rev'] = b0[0]\n"
-        "                res['dpcd_max_downspread'] = b0[7]\n"
-        "            try:\n"
-        "                f.seek(0x2200)\n"
-        "                b2 = f.read(8)\n"
-        "                if len(b2) >= 8:\n"
-        "                    res['dpcd_ext_max_downspread'] = b2[7]\n"
-        "            except OSError:\n"
-        "                pass\n"
+        "        fd = os.open(aux, os.O_RDONLY | os.O_NOFOLLOW)\n"
+        "        try:\n"
+        "            with os.fdopen(fd, 'rb') as f:\n"
+        "                b0 = f.read(16)\n"
+        "                if len(b0) >= 8:\n"
+        "                    res['dpcd_rev'] = b0[0]\n"
+        "                    res['dpcd_max_downspread'] = b0[7]\n"
+        "                try:\n"
+        "                    f.seek(0x2200)\n"
+        "                    b2 = f.read(8)\n"
+        "                    if len(b2) >= 8:\n"
+        "                        res['dpcd_ext_max_downspread'] = b2[7]\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "        except Exception:\n"
+        "            pass\n"
         "    except OSError:\n"
         "        pass\n"
-        "print(json.dumps(res))\n"
+        "print(json.dumps(res), flush=True)\n"
     )
-    cmd = [runner, _python_exe(), "-I", "-c", probe_code, card_num, short_name, aux_path or ""]
-    proc = subprocess.run(cmd, text=True, capture_output=True, check=True, timeout=300)
-    return json.loads(proc.stdout.strip() or "{}")
+    cmd = [runner, _python_exe(), "-I", "-c", probe_code, card_num, short_name, aux_path or "", prefix]
+    stdout_text, _ = _run_with_progress(cmd, timeout=300, progress_cb=progress_cb, stage_prefix=prefix)
+    try:
+        parsed = json.loads(stdout_text.strip() or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Deep probe returned invalid data: {exc.msg}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Deep probe returned unexpected non-object data.")
+    return parsed
 
 
 def prepare_patch_bundle(rep: ConnectorReport) -> tuple[Path, Path, Path, dict[str, Any]]:
@@ -195,50 +418,62 @@ def prepare_patch_bundle(rep: ConnectorReport) -> tuple[Path, Path, Path, dict[s
     return bundle_dir, orig_path, patched_path, meta
 
 
-def apply_runtime_test(rep: ConnectorReport, patched_path: Path, use_pkexec: bool = False) -> None:
+def apply_runtime_test(
+    rep: ConnectorReport,
+    patched_path: Path,
+    use_pkexec: bool = False,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> None:
     """Apply RAM-only debugfs edid_override and trigger hotplug. Lost automatically on reboot."""
     card_num, short_name = _validate_card_and_conn(rep.card, rep.short_name)
     runner = _priv_runner(use_pkexec)
+    prefix = _new_stage_prefix()
+
+    if progress_cb is not None:
+        progress_cb("Waiting for administrator authorization…")
 
     helper = (
         _ROOT_READ_VALIDATE_EDID
         + "import pathlib, sys, time\n"
-        "card_num, conn, src = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "card_num, conn, src, pfx = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+        "def _st(m): print(pfx + m, flush=True)\n"
+        "_st('Validating patched EDID…')\n"
         "data = _read_valid_edid(src)\n"
         "base = pathlib.Path(f'/sys/kernel/debug/dri/{card_num}/{conn}')\n"
+        "_st('Applying RAM-only override & re-detecting display…')\n"
         "(base / 'edid_override').write_bytes(data)\n"
         "(base / 'trigger_hotplug').write_text('1\\n', encoding='utf-8')\n"
         "time.sleep(1.5)\n"
     )
-    subprocess.run(
-        [runner, _python_exe(), "-I", "-c", helper, card_num, short_name, str(patched_path)],
-        check=True,
-        text=True,
-        capture_output=True,
-        timeout=300,
-    )
+    cmd = [runner, _python_exe(), "-I", "-c", helper, card_num, short_name, str(patched_path), prefix]
+    _run_with_progress(cmd, timeout=300, progress_cb=progress_cb, stage_prefix=prefix)
 
 
-def revert_runtime_test(rep: ConnectorReport, use_pkexec: bool = False) -> None:
+def revert_runtime_test(
+    rep: ConnectorReport,
+    use_pkexec: bool = False,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> None:
     """Clear RAM-only debugfs edid_override and re-detect native monitor EDID."""
     card_num, short_name = _validate_card_and_conn(rep.card, rep.short_name)
     runner = _priv_runner(use_pkexec)
+    prefix = _new_stage_prefix()
+
+    if progress_cb is not None:
+        progress_cb("Waiting for administrator authorization…")
 
     helper = (
         "import pathlib, sys, time\n"
-        "card_num, conn = sys.argv[1], sys.argv[2]\n"
+        "card_num, conn, pfx = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "def _st(m): print(pfx + m, flush=True)\n"
         "base = pathlib.Path(f'/sys/kernel/debug/dri/{card_num}/{conn}')\n"
+        "_st('Clearing override & re-detecting native EDID…')\n"
         "(base / 'edid_override').write_bytes(b'reset')\n"
         "(base / 'trigger_hotplug').write_text('1\\n', encoding='utf-8')\n"
         "time.sleep(1.5)\n"
     )
-    subprocess.run(
-        [runner, _python_exe(), "-I", "-c", helper, card_num, short_name],
-        check=True,
-        text=True,
-        capture_output=True,
-        timeout=300,
-    )
+    cmd = [runner, _python_exe(), "-I", "-c", helper, card_num, short_name, prefix]
+    _run_with_progress(cmd, timeout=300, progress_cb=progress_cb, stage_prefix=prefix)
 
 
 def build_bazzite_install_plan(
@@ -293,7 +528,12 @@ def build_bazzite_install_plan(
 
 
 def apply_bazzite_persistent(
-    sys_info: SystemInfo, rep: ConnectorReport, patched_path: Path, bundle_dir: Path, use_pkexec: bool = False
+    sys_info: SystemInfo,
+    rep: ConnectorReport,
+    patched_path: Path,
+    bundle_dir: Path,
+    use_pkexec: bool = False,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> str:
     """Install EDID override persistently on Bazzite/rpm-ostree using /etc/firmware/edid/."""
     plan = build_bazzite_install_plan(sys_info, rep, patched_path)
@@ -304,6 +544,7 @@ def apply_bazzite_persistent(
     dst = plan["firmware_dst"]
     dracut_conf = plan["dracut_conf"]
     karg_fw, karg_edid = plan["kargs_add"]
+    prefix = _new_stage_prefix()
 
     # Record exact revert commands privately before changing anything
     revert_script = bundle_dir / "revert_persistent.sh"
@@ -311,12 +552,17 @@ def apply_bazzite_persistent(
     rfd = os.open(str(revert_script), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o700)
     with os.fdopen(rfd, "wb") as rf:
         rf.write(revert_content.encode("utf-8"))
-    os.chmod(revert_script, 0o700)
+        os.fchmod(rf.fileno(), 0o700)
+
+    if progress_cb is not None:
+        progress_cb("Waiting for administrator authorization…")
 
     helper = (
         _ROOT_READ_VALIDATE_EDID
         + "import os, pathlib, shutil, subprocess, sys, tempfile\n"
-        "src, dst, conf, kfw, kedid = sys.argv[1:6]\n"
+        "src, dst, conf, kfw, kedid, pfx = sys.argv[1:7]\n"
+        "def _st(m): print(pfx + m, flush=True)\n"
+        "_st('Validating & installing /etc/firmware/edid/…')\n"
         "data = _read_valid_edid(src)\n"
         "def _atomic_write(target, payload):\n"
         "    t = pathlib.Path(target)\n"
@@ -335,13 +581,16 @@ def apply_bazzite_persistent(
         "            pass\n"
         "        raise\n"
         "_atomic_write(dst, data)\n"
+        "_st('Writing dracut config…')\n"
         "_atomic_write(conf, f'install_items+=\" {dst} \"\\n'.encode('utf-8'))\n"
+        "_st('Staging rpm-ostree kargs & regenerating initramfs (may take ~1 min)…')\n"
         "subprocess.run([\n"
         "    'rpm-ostree', 'kargs',\n"
         "    f'--append-if-missing={kfw}',\n"
         "    f'--append-if-missing={kedid}',\n"
         "], check=True)\n"
-        "print('Persistent install staged. Reboot to apply.')\n"
+        "print('Persistent install staged. Reboot to apply.', flush=True)\n"
+        "_st('Verifying EDID inside regenerated initramfs…')\n"
         "try:\n"
         "    imgs = sorted(\n"
         "        pathlib.Path('/ostree/deploy').glob('*/deploy/*/usr/lib/modules/*/initramfs.img'),\n"
@@ -351,17 +600,12 @@ def apply_bazzite_persistent(
         "        out = subprocess.check_output(['lsinitrd', str(imgs[0])], text=True, stderr=subprocess.DEVNULL)\n"
         "        needle = dst.lstrip('/')\n"
         "        hits = [ln for ln in out.splitlines() if needle in ln]\n"
-        "        print('initramfs check:', hits if hits else 'NOT FOUND — inspect manually before rebooting!')\n"
+        "        print('initramfs check:', hits if hits else 'NOT FOUND — inspect manually before rebooting!', flush=True)\n"
         "except Exception as exc:\n"
-        "    print(f'initramfs check warning: {exc}')\n"
+        "    print(f'initramfs check warning: {exc}', flush=True)\n"
     )
-    proc = subprocess.run(
-        [runner, _python_exe(), "-I", "-c", helper, str(patched_path), dst, dracut_conf, karg_fw, karg_edid],
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=300,
-    )
+    cmd = [runner, _python_exe(), "-I", "-c", helper, str(patched_path), dst, dracut_conf, karg_fw, karg_edid, prefix]
+    stdout_text, _ = _run_with_progress(cmd, timeout=300, progress_cb=progress_cb, stage_prefix=prefix)
     jfd = os.open(str(bundle_dir / "journal.md"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(jfd, "a", encoding="utf-8") as jf:
         jf.write(
@@ -376,10 +620,10 @@ def apply_bazzite_persistent(
                     "",
                     "### Output",
                     "```text",
-                    proc.stdout.strip(),
+                    stdout_text.strip(),
                     "```",
                     "",
                 ]
             )
         )
-    return proc.stdout.strip()
+    return stdout_text.strip()

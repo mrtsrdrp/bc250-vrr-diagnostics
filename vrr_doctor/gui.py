@@ -6,9 +6,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
-from PyQt6.QtCore import QProcess, QSize, Qt
+from PyQt6.QtCore import QObject, QProcess, QSize, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMainWindow,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -76,6 +77,22 @@ QFrame#HeroCard, QFrame#SectionCard, QFrame#FindingCard, QFrame#StatTile, QFrame
 QFrame#PrivacyBanner {
     border: 1px solid rgba(45, 212, 191, 0.40);
     background-color: rgba(45, 212, 191, 0.10);
+}
+QFrame#ProgressBanner {
+    border: 1px solid rgba(56, 189, 248, 0.40);
+    border-radius: 10px;
+    background-color: rgba(56, 189, 248, 0.10);
+}
+QProgressBar#TaskProgress {
+    border: none;
+    border-radius: 3px;
+    background-color: rgba(148, 163, 184, 0.22);
+    max-height: 6px;
+    min-height: 6px;
+}
+QProgressBar#TaskProgress::chunk {
+    border-radius: 3px;
+    background-color: #14b8a6;
 }
 QPushButton#PrimaryBtn {
     background-color: #0d9488;
@@ -222,7 +239,11 @@ def _is_auth_cancelled(exc: Exception) -> bool:
 
 def _format_exc(exc: Exception) -> str:
     if isinstance(exc, subprocess.TimeoutExpired):
-        return f"Command timed out after {exc.timeout} seconds. No further action was taken."
+        return (
+            f"Command timed out after {exc.timeout} seconds. "
+            "If an administrator operation (such as rpm-ostree) was running, "
+            "it may still be finishing in the background — verify before rebooting."
+        )
     if isinstance(exc, subprocess.CalledProcessError):
         stderr = (exc.stderr or "").strip()
         if _is_auth_cancelled(exc):
@@ -511,6 +532,34 @@ def _with_info(btn: QPushButton, parent: QWidget, info_key: str) -> QWidget:
     return wrap
 
 
+# Module-level retention keeps unparented QThreads & workers alive until they exit cleanly,
+# preventing premature GC of workers and Qt SIGABRT on window close.
+_ORPHAN_TASKS: dict[QThread, "_TaskWorker"] = {}
+
+
+class _TaskWorker(QObject):
+    """Runs a single blocking operation on a worker QThread with live stage updates."""
+
+    progress = pyqtSignal(str)
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(object)
+    finished = pyqtSignal()
+
+    def __init__(self, fn: Callable[[Callable[[str], None]], Any]) -> None:
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self._fn(self.progress.emit)
+        except Exception as exc:
+            self.failed.emit(exc)
+        else:
+            self.succeeded.emit(result)
+        finally:
+            self.finished.emit()
+
+
 class VrrDoctorWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -525,6 +574,13 @@ class VrrDoctorWindow(QMainWindow):
         self.connectors: list[ConnectorReport] = []
         # Keyed by connector name (e.g. "card1-DP-1") to prevent cross-monitor mix-ups
         self.bundles: dict[str, tuple[Path, Path]] = {}
+        self._running_threads: set[QThread] = set()
+        self._closing = False
+        self._busy = False
+        self._task_elapsed_s = 0
+        self._task_timer = QTimer(self)
+        self._task_timer.setInterval(1000)
+        self._task_timer.timeout.connect(self._tick_elapsed)
 
         root = QWidget()
         root.setStyleSheet(_STYLESHEET)
@@ -587,6 +643,37 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_update.clicked.connect(self.check_updates)
         toolbar.addWidget(_with_info(self.btn_update, self, "update"))
         main_lay.addLayout(toolbar)
+
+        # --- Inline Progress Banner (hidden when idle) ---
+        self.progress_banner = QFrame()
+        self.progress_banner.setObjectName("ProgressBanner")
+        pb_lay = QVBoxLayout(self.progress_banner)
+        pb_lay.setContentsMargins(14, 9, 14, 10)
+        pb_lay.setSpacing(6)
+        pb_top = QHBoxLayout()
+        pb_top.setSpacing(8)
+        self.progress_title_lbl = QLabel("")
+        self.progress_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.progress_title_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #38bdf8;")
+        self.progress_stage_lbl = QLabel("")
+        self.progress_stage_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.progress_stage_lbl.setWordWrap(True)
+        self.progress_stage_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.progress_stage_lbl.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        self.progress_elapsed_lbl = QLabel("")
+        self.progress_elapsed_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.progress_elapsed_lbl.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        pb_top.addWidget(self.progress_title_lbl)
+        pb_top.addWidget(self.progress_stage_lbl, 1)
+        pb_top.addWidget(self.progress_elapsed_lbl)
+        pb_lay.addLayout(pb_top)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("TaskProgress")
+        self.progress_bar.setRange(0, 0)  # smooth indeterminate animation
+        self.progress_bar.setTextVisible(False)
+        pb_lay.addWidget(self.progress_bar)
+        self.progress_banner.setVisible(False)
+        main_lay.addWidget(self.progress_banner)
 
         # --- Tabs ---
         self.tabs = QTabWidget()
@@ -679,8 +766,126 @@ class VrrDoctorWindow(QMainWindow):
         main_lay.addWidget(self.tabs, 1)
 
         self.setCentralWidget(root)
-        self.statusBar().showMessage("Ready — read-only scan only.")
-        self.refresh()
+        self.statusBar().showMessage("Ready — scanning displays…")
+        self._apply_enabled_state()
+        QTimer.singleShot(0, self.refresh)
+
+    def _tick_elapsed(self) -> None:
+        self._task_elapsed_s += 1
+        self.progress_elapsed_lbl.setText(f"{self._task_elapsed_s}s")
+
+    def _apply_enabled_state(self) -> None:
+        if self._busy:
+            self.conn_combo.setEnabled(False)
+            self.btn_refresh.setEnabled(False)
+            self.btn_probe.setEnabled(False)
+            self.btn_update.setEnabled(False)
+            self.btn_test.setEnabled(False)
+            self.btn_revert.setEnabled(False)
+            self.btn_persist.setEnabled(False)
+            return
+
+        rep = self._current_connector()
+        has_rep = bool(self.sys_info and rep)
+        self.conn_combo.setEnabled(len(self.connectors) > 0)
+        self.btn_refresh.setEnabled(True)
+        self.btn_update.setEnabled(True)
+        self.btn_probe.setEnabled(has_rep)
+        if not has_rep or rep is None:
+            self.btn_test.setEnabled(False)
+            self.btn_revert.setEnabled(False)
+            self.btn_persist.setEnabled(False)
+            return
+        patchable = bool(rep.edid and rep.edid.patchable_range_flag)
+        has_bundle = rep.connector in self.bundles
+        self.btn_test.setEnabled(patchable)
+        self.btn_revert.setEnabled(True)
+        self.btn_persist.setEnabled(patchable or has_bundle)
+
+    def _start_task(
+        self,
+        title: str,
+        initial_stage: str,
+        fn: Callable[[Callable[[str], None]], Any],
+        on_success: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+    ) -> bool:
+        if self._busy:
+            self.statusBar().showMessage("Another task is already running — please wait.")
+            return False
+
+        self._busy = True
+        self._task_elapsed_s = 0
+        self.progress_title_lbl.setText(f"{title} —")
+        self.progress_stage_lbl.setText(initial_stage)
+        self.progress_elapsed_lbl.setText("0s")
+        self.progress_banner.setVisible(True)
+        self.statusBar().showMessage(f"{title}: {initial_stage}")
+        self._apply_enabled_state()
+        self._task_timer.start()
+
+        # Unparented QThread prevents SIGABRT if the window closes while a blocking call runs.
+        thread = QThread()
+        worker = _TaskWorker(fn)
+        worker.moveToThread(thread)
+
+        self._running_threads.add(thread)
+        _ORPHAN_TASKS[thread] = worker
+
+        def _on_progress(msg: str) -> None:
+            if self._closing:
+                return
+            self.progress_stage_lbl.setText(msg)
+            self.statusBar().showMessage(f"{title}: {msg}")
+
+        def _on_done() -> None:
+            if self._closing:
+                return
+            self._task_timer.stop()
+            self.progress_banner.setVisible(False)
+            self._busy = False
+            self._apply_enabled_state()
+
+        def _on_thread_finished() -> None:
+            self._running_threads.discard(thread)
+            _ORPHAN_TASKS.pop(thread, None)
+
+        worker.progress.connect(_on_progress)
+        worker.succeeded.connect(lambda res: None if self._closing else (_on_done(), on_success(res)))
+        worker.failed.connect(lambda exc: None if self._closing else (_on_done(), on_error(exc)))
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(_on_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        thread.started.connect(worker.run)
+        thread.start()
+        return True
+
+    def closeEvent(self, event) -> None:
+        if self._busy:
+            confirm = _ask_styled_confirm(
+                self,
+                title="Task Still Running",
+                heading="Close While Task Is Running?",
+                message=(
+                    "A background operation (probe, test, install, or update) is still running. "
+                    "Closing now hides the window, while an active administrator operation may "
+                    "still finish in the background."
+                ),
+                kind="warning",
+                accept_text="Close Anyway",
+                cancel_text="Keep Open",
+                min_width=460,
+            )
+            if not confirm:
+                event.ignore()
+                return
+        self._closing = True
+        self._task_timer.stop()
+        for th in list(self._running_threads):
+            if th.isRunning():
+                th.quit()
+        super().closeEvent(event)
 
     def _clear_layout(self, layout) -> None:
         while layout.count():
@@ -702,25 +907,48 @@ class VrrDoctorWindow(QMainWindow):
             return self.connectors[idx]
         return None
 
-    def refresh(self) -> None:
+    def refresh(self, after_msg: Optional[str] = None) -> None:
+        if self._busy:
+            return
         prev_conn = self._current_connector().connector if self._current_connector() else None
-        self.sys_info = scan_system()
-        self.connectors = scan_connectors()
-        self.conn_combo.blockSignals(True)
-        self.conn_combo.clear()
-        restore_idx = 0
-        for i, rep in enumerate(self.connectors):
-            label = rep.short_name
-            if rep.edid:
-                label += f"  —  {rep.edid.manufacturer} {rep.edid.model_name}"
-            self.conn_combo.addItem(label)
-            if rep.connector == prev_conn:
-                restore_idx = i
-        if self.connectors:
-            self.conn_combo.setCurrentIndex(restore_idx)
-        self.conn_combo.blockSignals(False)
-        self._render_selected()
-        self.statusBar().showMessage(f"Scanned {len(self.connectors)} connected display(s) read-only.")
+
+        def _do_scan(cb: Callable[[str], None]):
+            cb("Inspecting system & kernel info…")
+            sys_info = scan_system()
+            cb("Reading connected displays & EDIDs…")
+            connectors = scan_connectors()
+            return sys_info, connectors
+
+        def _on_ok(payload) -> None:
+            sys_info, connectors = payload
+            self.sys_info = sys_info
+            self.connectors = connectors
+            self.conn_combo.blockSignals(True)
+            self.conn_combo.clear()
+            restore_idx = 0
+            for i, rep in enumerate(self.connectors):
+                label = rep.short_name
+                if rep.edid:
+                    label += f"  —  {rep.edid.manufacturer} {rep.edid.model_name}"
+                self.conn_combo.addItem(label)
+                if rep.connector == prev_conn:
+                    restore_idx = i
+            if self.connectors:
+                self.conn_combo.setCurrentIndex(restore_idx)
+            self.conn_combo.blockSignals(False)
+            self._render_selected()
+            if after_msg:
+                self.statusBar().showMessage(after_msg)
+            else:
+                self.statusBar().showMessage(f"Scanned {len(self.connectors)} connected display(s) read-only.")
+
+        def _on_err(exc: Exception) -> None:
+            if self.sys_info is None:
+                self._set_pill("SCAN FAILED", "#ef4444", "rgba(239, 68, 68, 0.16)")
+            self.statusBar().showMessage("Display scan failed.")
+            _show_styled_message(self, title="Scan Failed", heading="Could Not Scan Displays", message=_format_exc(exc), kind="error")
+
+        self._start_task("Scanning Displays", "Inspecting system & kernel info…", _do_scan, _on_ok, _on_err)
 
     def _render_selected(self) -> None:
         self._clear_layout(self.stats_row)
@@ -731,18 +959,11 @@ class VrrDoctorWindow(QMainWindow):
             self._set_pill("NO DISPLAY", "#94a3b8", "rgba(148,163,184,0.14)")
             self.patch_status_lbl.setText("No connected DRM display found.")
             self.report_box.setPlainText("")
-            self.btn_probe.setEnabled(False)
-            self.btn_test.setEnabled(False)
-            self.btn_revert.setEnabled(False)
-            self.btn_persist.setEnabled(False)
+            self._apply_enabled_state()
             return
 
-        self.btn_probe.setEnabled(True)
         patchable = bool(rep.edid and rep.edid.patchable_range_flag)
-        has_bundle = rep.connector in self.bundles
-        self.btn_test.setEnabled(patchable)
-        self.btn_revert.setEnabled(True)
-        self.btn_persist.setEnabled(patchable or has_bundle)
+        self._apply_enabled_state()
 
         if rep.vrr_capable == 1:
             self._set_pill("VRR CAPABLE", "#22c55e", "rgba(34, 197, 94, 0.16)")
@@ -780,109 +1001,127 @@ class VrrDoctorWindow(QMainWindow):
         self.statusBar().showMessage("Copied sanitized report to clipboard (no serials/paths/usernames).")
 
     def check_updates(self) -> None:
-        self.btn_update.setEnabled(False)
-        self.statusBar().showMessage("Checking GitHub for updates (manual request)...")
-        QApplication.processEvents()
-        try:
-            result = check_for_updates()
-        except Exception as exc:
+        if self._busy:
+            return
+
+        def _on_checked(result) -> None:
+            if not result.update_available:
+                self.statusBar().showMessage(result.message)
+                _show_styled_message(self, title="Up to Date", heading="You're Up to Date", message=result.message, kind="success")
+                return
+
+            confirmed = _ask_styled_confirm(
+                self,
+                title="Update Available",
+                heading=f"v{result.current_version} → v{result.latest_version}",
+                message=(
+                    f"Target ref: {result.target_ref}. Clones from GitHub into a temporary directory "
+                    "and runs user-space install.sh (no sudo; backups and /etc/firmware/edid/ untouched)."
+                ),
+                kind="update",
+                preview_label="Release Notes" if result.release_notes else "",
+                preview_text=result.release_notes,
+                accept_text="Update Now",
+                cancel_text="Not Now",
+                min_width=540,
+            )
+            if not confirmed:
+                self.statusBar().showMessage(f"Update skipped (v{result.latest_version} available).")
+                return
+
+            def _on_updated(output: str) -> None:
+                self.statusBar().showMessage(
+                    f"Updated to v{result.latest_version}. Restart the app to load the new version."
+                )
+                dlg = StyledDialog(
+                    self,
+                    window_title="Update Complete",
+                    heading=f"Updated to v{result.latest_version}",
+                    message=(
+                        f"{APP_DISPLAY_NAME} has been updated successfully. "
+                        "Restart the app to start using the new version."
+                    ),
+                    kind="success",
+                    details_text=output,
+                    details_label="Show Install Details",
+                    accept_text="Restart Now",
+                    cancel_text="Later",
+                    default_accept=True,
+                    min_width=480,
+                )
+                if dlg.exec() == QDialog.DialogCode.Accepted:
+                    launcher = Path.home() / ".local" / "bin" / "vrr-doctor"
+                    ok = False
+                    if launcher.is_file() and not launcher.is_symlink() and os.access(launcher, os.X_OK):
+                        ok, _ = QProcess.startDetached(str(launcher), [])
+                    if not ok:
+                        ok, _ = QProcess.startDetached(sys.executable, ["-m", "vrr_doctor.gui"])
+                    if ok:
+                        self._closing = True
+                        self._task_timer.stop()
+                        for th in list(self._running_threads):
+                            th.wait(500)
+                        QApplication.quit()
+                    else:
+                        _show_styled_message(
+                            self,
+                            title="Restart Manually",
+                            heading="Update Installed",
+                            message=f"Could not relaunch automatically. Please close and reopen {APP_DISPLAY_NAME}.",
+                            kind="warning",
+                        )
+
+            def _on_update_err(exc: Exception) -> None:
+                self.statusBar().showMessage("Update failed.")
+                _show_styled_message(self, title="Update Failed", heading="Update Failed", message=_format_exc(exc), kind="error")
+
+            self._start_task(
+                f"Updating to v{result.latest_version}",
+                f"Downloading {result.target_ref} from GitHub…",
+                lambda cb: perform_user_space_update(target_ref=result.target_ref, progress_cb=cb),
+                _on_updated,
+                _on_update_err,
+            )
+
+        def _on_check_err(exc: Exception) -> None:
             self.statusBar().showMessage("Update check failed.")
             _show_styled_message(self, title="Update Check Failed", heading="Could Not Check Updates", message=_format_exc(exc), kind="warning")
-            self.btn_update.setEnabled(True)
-            return
 
-        if not result.update_available:
-            self.statusBar().showMessage(result.message)
-            _show_styled_message(self, title="Up to Date", heading="You're Up to Date", message=result.message, kind="success")
-            self.btn_update.setEnabled(True)
-            return
-
-        confirmed = _ask_styled_confirm(
-            self,
-            title="Update Available",
-            heading=f"v{result.current_version} → v{result.latest_version}",
-            message=(
-                f"Target ref: {result.target_ref}. Clones from GitHub into a temporary directory "
-                "and runs user-space install.sh (no sudo; backups and /etc/firmware/edid/ untouched)."
-            ),
-            kind="update",
-            preview_label="Release Notes" if result.release_notes else "",
-            preview_text=result.release_notes,
-            accept_text="Update Now",
-            cancel_text="Not Now",
-            min_width=540,
+        self._start_task(
+            "Checking for Updates",
+            "Checking latest GitHub release…",
+            lambda cb: check_for_updates(progress_cb=cb),
+            _on_checked,
+            _on_check_err,
         )
-        if not confirmed:
-            self.statusBar().showMessage(f"Update skipped (v{result.latest_version} available).")
-            self.btn_update.setEnabled(True)
-            return
-
-        try:
-            self.statusBar().showMessage("Downloading and installing update...")
-            QApplication.processEvents()
-            output = perform_user_space_update(target_ref=result.target_ref)
-        except Exception as exc:
-            self.statusBar().showMessage("Update failed.")
-            _show_styled_message(self, title="Update Failed", heading="Update Failed", message=_format_exc(exc), kind="error")
-            return
-        finally:
-            self.btn_update.setEnabled(True)
-
-        self.statusBar().showMessage(
-            f"Updated to v{result.latest_version}. Restart the app to load the new version."
-        )
-        dlg = StyledDialog(
-            self,
-            window_title="Update Complete",
-            heading=f"Updated to v{result.latest_version}",
-            message=(
-                f"{APP_DISPLAY_NAME} has been updated successfully. "
-                "Restart the app to start using the new version."
-            ),
-            kind="success",
-            details_text=output,
-            details_label="Show Install Details",
-            accept_text="Restart Now",
-            cancel_text="Later",
-            default_accept=True,
-            min_width=480,
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            launcher = Path.home() / ".local" / "bin" / "vrr-doctor"
-            ok = False
-            if launcher.is_file() and not launcher.is_symlink() and os.access(launcher, os.X_OK):
-                ok, _ = QProcess.startDetached(str(launcher), [])
-            if not ok:
-                ok, _ = QProcess.startDetached(sys.executable, ["-m", "vrr_doctor.gui"])
-            if ok:
-                QApplication.quit()
-            else:
-                _show_styled_message(
-                    self,
-                    title="Restart Manually",
-                    heading="Update Installed",
-                    message=f"Could not relaunch automatically. Please close and reopen {APP_DISPLAY_NAME}.",
-                    kind="warning",
-                )
 
     def deep_probe(self) -> None:
         rep = self._current_connector()
-        if not rep:
+        if not rep or self._busy:
             return
-        try:
-            probe = run_privileged_probe(rep, use_pkexec=True)
+
+        def _on_ok(probe: dict[str, Any]) -> None:
             apply_privileged_probe(rep, probe)
             self._render_selected()
             self.statusBar().showMessage("Read-only DPCD / debugfs probe complete.")
-        except Exception as exc:
+
+        def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("Deep Probe cancelled — no password entered, nothing changed.")
                 return
             _show_styled_message(self, title="Deep Probe Failed", heading="Deep Probe Failed", message=_format_exc(exc), kind="warning")
 
+        self._start_task(
+            "Deep Probe",
+            "Waiting for administrator authorization…",
+            lambda cb: run_privileged_probe(rep, use_pkexec=True, progress_cb=cb),
+            _on_ok,
+            _on_err,
+        )
+
     def test_runtime_fix(self) -> None:
         rep = self._current_connector()
-        if not rep or not rep.edid or not rep.edid.patchable_range_flag:
+        if not rep or self._busy or not rep.edid or not rep.edid.patchable_range_flag:
             return
         try:
             raw = Path(rep.edid_path).read_bytes()
@@ -915,44 +1154,67 @@ class VrrDoctorWindow(QMainWindow):
 
         try:
             bundle_dir, _, patched_path, _ = prepare_patch_bundle(rep)
-            apply_runtime_test(rep, patched_path, use_pkexec=True)
-            self.bundles[rep.connector] = (bundle_dir, patched_path)
-            self.refresh()
-            self.statusBar().showMessage(
-                f"RAM-only override applied on {rep.short_name}. "
-                "Enable Adaptive Sync in Display Settings and test in a game."
-            )
         except Exception as exc:
+            _show_styled_message(self, title="Runtime Test Failed", heading="Could Not Create Backup", message=_format_exc(exc), kind="error")
+            return
+
+        def _on_ok(_) -> None:
+            self.bundles[rep.connector] = (bundle_dir, patched_path)
+            self.refresh(
+                after_msg=(
+                    f"RAM-only override applied on {rep.short_name}. "
+                    "Enable Adaptive Sync in Display Settings and test in a game."
+                )
+            )
+
+        def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("RAM-only test cancelled — no override applied.")
                 return
             _show_styled_message(self, title="Runtime Test Failed", heading="RAM-Only Test Failed", message=_format_exc(exc), kind="error")
 
+        self._start_task(
+            "Step 1: RAM-Only Test",
+            "Waiting for administrator authorization…",
+            lambda cb: apply_runtime_test(rep, patched_path, use_pkexec=True, progress_cb=cb),
+            _on_ok,
+            _on_err,
+        )
+
     def revert_test(self) -> None:
         rep = self._current_connector()
-        if not rep:
+        if not rep or self._busy:
             return
-        try:
-            revert_runtime_test(rep, use_pkexec=True)
+
+        def _on_ok(_) -> None:
             self.bundles.pop(rep.connector, None)
-            self.refresh()
-            self.statusBar().showMessage(f"Reverted RAM-only override on {rep.short_name}.")
-        except Exception as exc:
+            self.refresh(after_msg=f"Reverted RAM-only override on {rep.short_name}.")
+
+        def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("Revert cancelled — nothing changed.")
                 return
             _show_styled_message(self, title="Revert Failed", heading="Revert Failed", message=_format_exc(exc), kind="error")
 
+        self._start_task(
+            "Revert RAM Test",
+            "Waiting for administrator authorization…",
+            lambda cb: revert_runtime_test(rep, use_pkexec=True, progress_cb=cb),
+            _on_ok,
+            _on_err,
+        )
+
     def install_persistent(self) -> None:
         rep = self._current_connector()
-        if not rep or not self.sys_info:
+        if not rep or self._busy or not self.sys_info:
             return
+        sys_info = self.sys_info
         bundle = self.bundles.get(rep.connector)
         if not bundle and not (rep.edid and rep.edid.patchable_range_flag):
             return
         try:
             preview_path = bundle[1] if bundle else Path(STATE_ROOT) / "<timestamp>" / make_edid_filename(rep)
-            plan = build_bazzite_install_plan(self.sys_info, rep, preview_path)
+            plan = build_bazzite_install_plan(sys_info, rep, preview_path)
         except Exception as exc:
             _show_styled_message(self, title="Install Plan Failed", heading="Could Not Build Plan", message=_format_exc(exc), kind="error")
             return
@@ -987,12 +1249,14 @@ class VrrDoctorWindow(QMainWindow):
         try:
             if not bundle:
                 bundle_dir, _, patched_path, _ = prepare_patch_bundle(rep)
-                bundle = (bundle_dir, patched_path)
-                self.bundles[rep.connector] = bundle
-            bundle_dir, patched_path = bundle
-            output = apply_bazzite_persistent(
-                self.sys_info, rep, patched_path, bundle_dir, use_pkexec=True
-            )
+            else:
+                bundle_dir, patched_path = bundle
+        except Exception as exc:
+            _show_styled_message(self, title="Persistent Install Failed", heading="Could Not Create Backup", message=_format_exc(exc), kind="error")
+            return
+
+        def _on_ok(output: str) -> None:
+            self.bundles[rep.connector] = (bundle_dir, patched_path)
             _show_styled_message(
                 self,
                 title="Persistent Install Complete",
@@ -1007,11 +1271,20 @@ class VrrDoctorWindow(QMainWindow):
                 accept_text="Done",
             )
             self.statusBar().showMessage("Persistent install staged. Reboot to verify before deleting any backup.")
-        except Exception as exc:
+
+        def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):
                 self.statusBar().showMessage("Persistent install cancelled — nothing changed.")
                 return
             _show_styled_message(self, title="Persistent Install Failed", heading="Install Failed", message=_format_exc(exc), kind="error")
+
+        self._start_task(
+            "Step 2: Installing Permanently",
+            "Waiting for administrator authorization…",
+            lambda cb: apply_bazzite_persistent(sys_info, rep, patched_path, bundle_dir, use_pkexec=True, progress_cb=cb),
+            _on_ok,
+            _on_err,
+        )
 
 
 def main() -> int:
