@@ -375,6 +375,7 @@ class StyledDialog(QDialog):
         details_text: str = "",
         details_label: str = "Show Details",
         accept_text: str = "OK",
+        middle_text: Optional[str] = None,
         cancel_text: Optional[str] = None,
         default_accept: bool = True,
         min_width: int = 470,
@@ -415,7 +416,7 @@ class StyledDialog(QDialog):
         msg.setTextFormat(Qt.TextFormat.PlainText)
         msg.setWordWrap(True)
         msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        msg.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        msg.setStyleSheet("font-size: 12px;")
         text_col.addWidget(hdr)
         text_col.addWidget(msg)
         top.addLayout(text_col, 1)
@@ -466,6 +467,13 @@ class StyledDialog(QDialog):
             cancel_btn.setObjectName("SecondaryBtn")
             cancel_btn.clicked.connect(self.reject)
             btn_row.addWidget(cancel_btn)
+
+        if middle_text:
+            middle_btn = QPushButton(middle_text)
+            middle_btn.setObjectName("SecondaryBtn")
+            middle_btn.setAutoDefault(False)
+            middle_btn.clicked.connect(lambda: self.done(2))
+            btn_row.addWidget(middle_btn)
 
         accept_btn = QPushButton(accept_text)
         accept_btn.setObjectName("PrimaryBtn")
@@ -801,7 +809,7 @@ class VrrDoctorWindow(QMainWindow):
         self.progress_stage_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.progress_stage_lbl.setWordWrap(True)
         self.progress_stage_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.progress_stage_lbl.setStyleSheet("font-size: 12px; color: #cbd5e1;")
+        self.progress_stage_lbl.setStyleSheet("font-size: 12px;")
         self.progress_elapsed_lbl = QLabel("")
         self.progress_elapsed_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.progress_elapsed_lbl.setStyleSheet("font-size: 11px; color: #94a3b8;")
@@ -1283,10 +1291,64 @@ class VrrDoctorWindow(QMainWindow):
         self.patch_status_lbl.setText(patch_note)
         self.report_box.setPlainText(build_sanitized_report(self.sys_info, [rep]))
 
+    def _confirm_without_deep_probe(self, anyway_label: str) -> bool:
+        """Warn when copying/sharing a report for an unresolved display without Deep Probe data.
+
+        Returns True to proceed copying/sharing now, False if cancelled or Deep Probe was started.
+        """
+        rep = self._current_connector()
+        if rep is None or rep.probe_executed or rep.vrr_capable == 1:
+            return True
+
+        if rep.short_name.startswith("DP-"):
+            msg = (
+                "Deep Probe has not been run yet for this display, so this report is missing:\n\n"
+                "• Kernel debugfs vrr_range (whether the kernel accepted your monitor's Hz range or "
+                "rejected it as 0–0 Hz)\n"
+                "• DisplayPort DPCD 0x00007 & 0x02207 (whether your monitor advertises "
+                "IGNORE_MSA_TIMING_PARAM=True over the cable, or has FreeSync/Adaptive-Sync disabled "
+                "in the monitor OSD)\n\n"
+                "Without those values, support is limited — we cannot tell whether the blocker is your "
+                "EDID, a monitor OSD setting, or a driver/firmware quirk, so troubleshooting usually takes "
+                "an extra round trip.\n\n"
+                "Deep Probe is read-only and makes no changes (asks for your password once)."
+            )
+        else:
+            msg = (
+                "Deep Probe has not been run yet for this display, so this report is missing:\n\n"
+                "• Kernel debugfs vrr_range (whether the kernel accepted your monitor's Hz range or "
+                "rejected it as 0–0 Hz)\n\n"
+                "Without this value, support is limited — we cannot confirm whether the kernel accepted "
+                "or rejected your display's VRR range. (DisplayPort DPCD checks apply only to DP outputs.)\n\n"
+                "Deep Probe is read-only and makes no changes (asks for your password once)."
+            )
+
+        dlg = StyledDialog(
+            self,
+            window_title="Deep Probe Recommended",
+            heading="Deep Probe Has Not Been Run",
+            message=msg,
+            kind="warning",
+            accept_text="Run Deep Probe First",
+            middle_text=anyway_label,
+            cancel_text="Cancel",
+            default_accept=False,
+            min_width=520,
+        )
+        rc = dlg.exec()
+        if rc == 2:
+            return True
+        if rc == QDialog.DialogCode.Accepted:
+            self.deep_probe()
+            return False
+        return False
+
     def copy_report(self) -> None:
         report = self.report_box.toPlainText()
         if not report.strip():
             self.statusBar().showMessage("No diagnostic report is ready to copy yet.")
+            return
+        if not self._confirm_without_deep_probe("Copy Anyway"):
             return
         QApplication.clipboard().setText(report)
         self.statusBar().showMessage("Copied sanitized report to clipboard (no serials/paths/usernames).")
@@ -1294,6 +1356,8 @@ class VrrDoctorWindow(QMainWindow):
     def _copy_and_open_feedback(self, url: str, target_name: str) -> None:
         report = self.report_box.toPlainText()
         copied = bool(report.strip())
+        if copied and not self._confirm_without_deep_probe("Copy && Open Anyway"):
+            return
         if copied:
             QApplication.clipboard().setText(report)
         qurl = QUrl(url, QUrl.ParsingMode.StrictMode)
