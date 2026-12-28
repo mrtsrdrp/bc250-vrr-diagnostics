@@ -308,12 +308,12 @@ def _format_kernel_vrr_log(log_data: dict[str, Any]) -> str:
     if parts:
         return ", ".join(parts)
     if log_data.get("restore_failed"):
-        return "WARNING: failed to restore drm.debug — reset /sys/module/drm/parameters/debug manually"
+        return "WARNING: could not turn logging back off — run: echo 0 | sudo tee /sys/module/drm/parameters/debug"
     if log_data.get("replug_detected") is False:
-        return "No cable unplug/replug detected within 30s (drm.debug restored)"
+        return "No cable unplug/replug detected within 30s (logging turned back off)"
     if log_data.get("saw_caps_line"):
-        return "Caps function ran (no structured fields logged by this kernel)"
-    return "No existing VRR decision lines in dmesg (try Live Capture or drm.debug)"
+        return "Driver checked VRR, but this kernel did not print detailed values"
+    return "No VRR decision lines captured (try unplugging & replugging again)"
 
 
 def _has_displayid_vrr(edid: bytes) -> bool:
@@ -895,7 +895,7 @@ def build_overview_items(
             level=conn_level,
             label="Connection Type",
             summary=conn_sum,
-            what_it_is="Checks whether your display is connected directly or through an active adapter/converter (PCON).",
+            what_it_is="Checks whether your monitor is plugged straight into the PC or goes through an adapter.",
             what_it_means=conn_means,
         )
     )
@@ -936,7 +936,7 @@ def build_overview_items(
                 level=cf_level,
                 label="EDID Continuous Frequencies",
                 summary=cf_sum,
-                what_it_is="Checks EDID base byte 24 bit 0, which tells Linux whether the panel supports variable refresh rates.",
+                what_it_is="Checks whether your monitor supports variable refresh rates (EDID continuous-frequency flag).",
                 what_it_means=cf_means,
             )
         )
@@ -976,7 +976,7 @@ def build_overview_items(
                 level=rf_level,
                 label="EDID Range & Flags (0xFD)",
                 summary=rf_sum,
-                what_it_is="Checks the monitor's advertised min/max refresh rate (Hz) and the format flag Linux drm_edid.c requires to accept it.",
+                what_it_is="Checks the refresh-rate range (Hz) your monitor reports and whether it uses the format Linux expects.",
                 what_it_means=rf_means,
             )
         )
@@ -1050,7 +1050,7 @@ def build_overview_items(
                 level=ev_level,
                 label="Extra VRR Metadata Blocks",
                 summary=ev_sum,
-                what_it_is="Checks EDID extension blocks for AMD FreeSync VSDB, HDMI Forum VRR (HF-VSDB), and DisplayID Adaptive-Sync (tag 0x25).",
+                what_it_is="Checks extra VRR info your monitor sends over HDMI or DisplayPort (AMD VSDB, HDMI Forum VRR / HF-VSDB, DisplayID 0x25).",
                 what_it_means=ev_means,
             )
         )
@@ -1091,7 +1091,7 @@ def build_overview_items(
             level=vc_level,
             label="Kernel DRM vrr_capable",
             summary=vc_sum,
-            what_it_is="The final yes/no flag the GPU driver exposes to KDE/Gamescope saying whether VRR can be enabled.",
+            what_it_is="The final yes/no switch telling your desktop whether FreeSync / VRR is allowed on this screen.",
             what_it_means=vc_means,
         )
     )
@@ -1157,10 +1157,10 @@ def build_overview_items(
                 level="pending",
                 label="Kernel debugfs vrr_range",
                 summary="Needs Deep Probe",
-                what_it_is="Reads the exact min–max Hz range the GPU driver actually accepted for VRR from root-only debugfs.",
+                what_it_is="Shows the exact min–max Hz range your graphics driver actually accepted for FreeSync / VRR.",
                 what_it_means=(
-                    "Not checked yet. Click 'Deep Probe DPCD / debugfs' above (read-only, asks for your password once) "
-                    "to see whether the kernel accepted your monitor's Hz range or rejected it as 0-0 Hz."
+                    "Not checked yet. Click 'Deep Probe (DPCD)' above (read-only, asks for your password once) "
+                    "to see whether Linux accepted your monitor's Hz range or turned it into 0–0 Hz."
                 ),
             )
         )
@@ -1171,10 +1171,10 @@ def build_overview_items(
                 level="pending",
                 label="DPCD 0x00007 (IGNORE_MSA_TIMING_PARAM)",
                 summary="Needs Deep Probe",
-                what_it_is="Reads DisplayPort receiver capability byte 0x00007 over the cable to check whether your monitor allows variable blanking (Adaptive-Sync).",
+                what_it_is="Asks your monitor over the DisplayPort cable whether FreeSync / Adaptive-Sync is actually turned on.",
                 what_it_means=(
-                    "Not checked yet. Click 'Deep Probe DPCD / debugfs' above (read-only, asks for your password once) "
-                    "to check whether FreeSync/Adaptive-Sync is actually switched on in your monitor's OSD."
+                    "Not checked yet. Click 'Deep Probe (DPCD)' above (read-only, asks for your password once) "
+                    "to check whether your monitor is allowing FreeSync — the most common fix when it's OFF is turning it on in your monitor's own menu."
                 ),
             )
         )
@@ -1185,9 +1185,9 @@ def build_overview_items(
                 level="pending",
                 label="DPCD 0x02207 (Extended Cap)",
                 summary="Needs Deep Probe",
-                what_it_is="Reads the optional DP 1.3+ extended Adaptive-Sync flag at DPCD 0x02207 (only when the monitor sets DPCD 0x0000E bit 7).",
+                what_it_is="Checks the newer DisplayPort 1.3+ FreeSync/Adaptive-Sync flag (when your monitor supports it).",
                 what_it_means=(
-                    "Not checked yet. Click 'Deep Probe DPCD / debugfs' above to check this alongside DPCD 0x00007."
+                    "Not checked yet. Click 'Deep Probe (DPCD)' above to check this alongside the main DisplayPort flag."
                 ),
             )
         )
@@ -1319,15 +1319,14 @@ def build_overview_items(
                 section="probe",
                 level="pending",
                 label="Kernel VRR Decision Log",
-                summary="Optional — click Scan Log above",
+                summary="Optional — click VRR Log above",
                 what_it_is=(
-                    "Reads amdgpu_dm_update_freesync_caps fields from dmesg. Supports instant passive scanning "
-                    "or Live Capture (guides you to physically unplug/replug your cable while drm.debug=0x06 is "
-                    "temporarily active — never uses software trigger_hotplug)."
+                    "Records the exact decision your graphics driver makes about FreeSync / VRR while you unplug "
+                    "and plug back in your monitor cable."
                 ),
                 what_it_means=(
-                    "Useful when vrr_range is 0-0 Hz on an EDID 1.3 monitor or DP-to-HDMI adapter (PCON). "
-                    "Only numeric flags are kept — no raw dmesg lines, hostnames, or PCI slots."
+                    "Optional, mostly helpful when a TV or DisplayPort-to-HDMI adapter still shows VRR blocked. "
+                    "Temporary logging turns back off right afterward, and only numbers/flags are saved — no personal info."
                 ),
             )
         )
@@ -1344,12 +1343,11 @@ def build_overview_items(
                 label="Kernel VRR Decision Log",
                 summary=ksum,
                 what_it_is=(
-                    "Shows strictly parsed numeric/flag fields from amdgpu_dm_update_freesync_caps "
-                    "(no raw dmesg text, timestamps, PCI slots, or hostnames)."
+                    "A short numeric summary of what your graphics driver saw and decided when your monitor connected."
                 ),
                 what_it_means=(
-                    "These are the exact inputs and final result the amdgpu driver saw when deciding vrr_capable. "
-                    "Include them in a report when troubleshooting PCON adapters or non-standard EDIDs."
+                    "Shows the exact range and yes/no result from the driver (no personal info or raw log lines). "
+                    "Helpful to include when asking for help with adapters, TVs, or tricky monitors."
                     f"{cached_k}"
                 ),
             )

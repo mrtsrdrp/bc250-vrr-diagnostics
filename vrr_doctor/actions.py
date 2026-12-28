@@ -642,16 +642,15 @@ def apply_bazzite_persistent(
 def capture_kernel_vrr_log(
     rep: ConnectorReport,
     use_pkexec: bool = False,
-    wait_for_replug: bool = False,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    """Scan amdgpu VRR decision lines in kernel logs (never uses software trigger_hotplug).
+    """Live-capture amdgpu's VRR decision during a real physical cable unplug/replug.
 
-    - wait_for_replug=False: strictly passive read-only dmesg scan (never touches drm.debug).
-    - wait_for_replug=True: temporarily sets drm.debug |= 0x06 (DRM_UT_DRIVER | DRM_UT_KMS),
-      waits up to 30s for a real physical cable unplug->replug on /sys/class/drm/cardN-CONN/status,
-      parses strictly allowlisted numeric/flag fields inside the root helper, and always restores
-      the original drm.debug value in try...finally (with SIGTERM handler).
+    Temporarily enables drm.debug bits 0x06 (DRM_UT_DRIVER | DRM_UT_KMS), waits up to 30s
+    for /sys/class/drm/cardN-CONN/status to go disconnected -> connected, parses strictly
+    allowlisted numeric/flag fields inside the root helper, and always restores the
+    original drm.debug value in try...finally (with SIGTERM handler).
+    Never uses software trigger_hotplug.
     """
     card_num, short_name = _validate_card_and_conn(rep.card, rep.short_name)
     runner = _priv_runner(use_pkexec)
@@ -686,91 +685,74 @@ def capture_kernel_vrr_log(
         "            res['max_vfreq'] = min(int(m.group(3)), 100000)\n"
     )
 
-    if not wait_for_replug:
-        helper = (
-            "import json, os, re, shutil, subprocess, sys\n"
-            + parser_src
-            + "pfx = sys.argv[1]\n"
-            "print(pfx + 'Scanning existing kernel VRR logs (read-only)…', flush=True)\n"
-            "dmesg = '/usr/bin/dmesg' if os.path.exists('/usr/bin/dmesg') else (shutil.which('dmesg') or '/bin/dmesg')\n"
-            "raw = subprocess.check_output([dmesg, '--time-format=raw'], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10)\n"
-            "res = {'saw_caps_line': False}\n"
-            "_parse_lines(raw.splitlines(), res)\n"
-            "print(json.dumps(res), flush=True)\n"
-        )
-        cmd = [runner, _python_exe(), "-I", "-c", helper, prefix]
-        timeout_s = 60
-    else:
-        helper = (
-            "import json, os, pathlib, re, shutil, signal, subprocess, sys, time\n"
-            + parser_src
-            + "def _on_term(_sig, _frm): raise SystemExit(143)\n"
-            "signal.signal(signal.SIGTERM, _on_term)\n"
-            "card_num, conn, pfx = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-            "def _st(m): print(pfx + m, flush=True)\n"
-            "dbg = pathlib.Path('/sys/module/drm/parameters/debug')\n"
-            "status_p = pathlib.Path(f'/sys/class/drm/card{card_num}-{conn}/status')\n"
-            "if not dbg.is_file() or not status_p.is_file():\n"
-            "    raise RuntimeError('Required drm.debug or connector status interface is unavailable')\n"
-            "dmesg = '/usr/bin/dmesg' if os.path.exists('/usr/bin/dmesg') else (shutil.which('dmesg') or '/bin/dmesg')\n"
-            "orig = dbg.read_text(encoding='utf-8', errors='replace').strip()\n"
-            "orig_int = int(orig, 0) if orig else 0\n"
-            "res = {'saw_caps_line': False, 'replug_detected': False, 'restore_failed': False}\n"
-            "_st('Enabling drm.debug bits 0x06 temporarily…')\n"
-            "modified = False\n"
-            "try:\n"
-            "    before = subprocess.check_output([dmesg, '--time-format=raw'], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10).splitlines()\n"
-            "    marker = before[-1] if before else ''\n"
-            "    dbg.write_text(str(orig_int | 0x06), encoding='utf-8')\n"
-            "    modified = True\n"
-            "    deadline = time.monotonic() + 30.0\n"
-            "    saw_unplug = False\n"
-            "    saw_replug = False\n"
-            "    last_sec = -1\n"
-            "    while time.monotonic() < deadline:\n"
-            "        rem = max(0, int(deadline - time.monotonic() + 0.99))\n"
-            "        st = status_p.read_text(encoding='utf-8', errors='replace').strip()\n"
-            "        if not saw_unplug:\n"
-            "            if st != 'connected':\n"
-            "                saw_unplug = True\n"
-            "                _st('Cable unplugged — plug it back in now…')\n"
-            "            elif rem != last_sec:\n"
-            "                last_sec = rem\n"
-            "                _st(f'Unplug and reconnect monitor cable now ({rem}s left)…')\n"
-            "        else:\n"
-            "            if st == 'connected':\n"
-            "                saw_replug = True\n"
-            "                _st('Cable reconnected — reading kernel VRR log…')\n"
-            "                break\n"
-            "            elif rem != last_sec:\n"
-            "                last_sec = rem\n"
-            "                _st(f'Cable unplugged — plug it back in now ({rem}s left)…')\n"
-            "        time.sleep(0.25)\n"
-            "    if saw_replug:\n"
-            "        res['replug_detected'] = True\n"
-            "        time.sleep(2.0)\n"
-            "        after = subprocess.check_output([dmesg, '--time-format=raw'], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10).splitlines()\n"
-            "        start = 0\n"
-            "        if marker:\n"
-            "            for idx in range(len(after) - 1, -1, -1):\n"
-            "                if after[idx] == marker:\n"
-            "                    start = idx + 1\n"
-            "                    break\n"
-            "        _parse_lines(after[start:], res)\n"
-            "finally:\n"
-            "    if modified:\n"
-            "        _st('Restoring original drm.debug value…')\n"
-            "        try:\n"
-            "            dbg.write_text(str(orig_int), encoding='utf-8')\n"
-            "        except OSError as exc:\n"
-            "            res['restore_failed'] = True\n"
-            "            print(f'WARNING: failed to restore drm.debug to {orig_int}: {exc}', file=sys.stderr, flush=True)\n"
-            "print(json.dumps(res), flush=True)\n"
-        )
-        cmd = [runner, _python_exe(), "-I", "-c", helper, card_num, short_name, prefix]
-        timeout_s = 120
-
-    stdout_text, _ = _run_with_progress(cmd, timeout=timeout_s, progress_cb=progress_cb, stage_prefix=prefix)
+    helper = (
+        "import json, os, pathlib, re, shutil, signal, subprocess, sys, time\n"
+        + parser_src
+        + "def _on_term(_sig, _frm): raise SystemExit(143)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "card_num, conn, pfx = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "def _st(m): print(pfx + m, flush=True)\n"
+        "dbg = pathlib.Path('/sys/module/drm/parameters/debug')\n"
+        "status_p = pathlib.Path(f'/sys/class/drm/card{card_num}-{conn}/status')\n"
+        "if not dbg.is_file() or not status_p.is_file():\n"
+        "    raise RuntimeError('Required drm.debug or connector status interface is unavailable')\n"
+        "dmesg = '/usr/bin/dmesg' if os.path.exists('/usr/bin/dmesg') else (shutil.which('dmesg') or '/bin/dmesg')\n"
+        "orig = dbg.read_text(encoding='utf-8', errors='replace').strip()\n"
+        "orig_int = int(orig, 0) if orig else 0\n"
+        "res = {'saw_caps_line': False, 'replug_detected': False, 'restore_failed': False}\n"
+        "_st('Turning on temporary graphics logging…')\n"
+        "modified = False\n"
+        "try:\n"
+        "    before = subprocess.check_output([dmesg, '--time-format=raw'], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10).splitlines()\n"
+        "    marker = before[-1] if before else ''\n"
+        "    dbg.write_text(str(orig_int | 0x06), encoding='utf-8')\n"
+        "    modified = True\n"
+        "    deadline = time.monotonic() + 30.0\n"
+        "    saw_unplug = False\n"
+        "    saw_replug = False\n"
+        "    last_sec = -1\n"
+        "    while time.monotonic() < deadline:\n"
+        "        rem = max(0, int(deadline - time.monotonic() + 0.99))\n"
+        "        st = status_p.read_text(encoding='utf-8', errors='replace').strip()\n"
+        "        if not saw_unplug:\n"
+        "            if st != 'connected':\n"
+        "                saw_unplug = True\n"
+        "                _st('Cable unplugged — plug it back in now…')\n"
+        "            elif rem != last_sec:\n"
+        "                last_sec = rem\n"
+        "                _st(f'Unplug and reconnect your monitor cable now ({rem}s left)…')\n"
+        "        else:\n"
+        "            if st == 'connected':\n"
+        "                saw_replug = True\n"
+        "                _st('Monitor reconnected — reading result…')\n"
+        "                break\n"
+        "            elif rem != last_sec:\n"
+        "                last_sec = rem\n"
+        "                _st(f'Cable unplugged — plug it back in now ({rem}s left)…')\n"
+        "        time.sleep(0.25)\n"
+        "    if saw_replug:\n"
+        "        res['replug_detected'] = True\n"
+        "        time.sleep(2.0)\n"
+        "        after = subprocess.check_output([dmesg, '--time-format=raw'], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10).splitlines()\n"
+        "        start = 0\n"
+        "        if marker:\n"
+        "            for idx in range(len(after) - 1, -1, -1):\n"
+        "                if after[idx] == marker:\n"
+        "                    start = idx + 1\n"
+        "                    break\n"
+        "        _parse_lines(after[start:], res)\n"
+        "finally:\n"
+        "    if modified:\n"
+        "        _st('Turning temporary logging back off…')\n"
+        "        try:\n"
+        "            dbg.write_text(str(orig_int), encoding='utf-8')\n"
+        "        except OSError as exc:\n"
+        "            res['restore_failed'] = True\n"
+        "            print(f'WARNING: failed to restore drm.debug to {orig_int}: {exc}', file=sys.stderr, flush=True)\n"
+        "print(json.dumps(res), flush=True)\n"
+    )
+    cmd = [runner, _python_exe(), "-I", "-c", helper, card_num, short_name, prefix]
+    stdout_text, _ = _run_with_progress(cmd, timeout=120, progress_cb=progress_cb, stage_prefix=prefix)
     allowed_ints = (
         "signal",
         "hdmi_vrr",

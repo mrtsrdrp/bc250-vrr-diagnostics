@@ -238,78 +238,72 @@ QPlainTextEdit#ReportBox {
 _INFO_TEXTS = {
     "rescan": (
         "Rescan",
-        "Reads your connected display, EDID, DRM vrr_capable property, and KDE Adaptive Sync "
-        "setting again.\n\n• Needs password: No\n• Changes anything: No (read-only)",
+        "Refreshes your monitor info and checks if FreeSync / VRR is available right now.\n\n"
+        "• Password needed: No\n• Changes anything: No (read-only)",
     ),
     "probe": (
-        "Deep Probe DPCD / debugfs",
-        "Asks for your password (pkexec) to read two root-only diagnostics:\n"
-        "• debugfs vrr_range (the min/max Hz the kernel actually accepts)\n"
-        "• DisplayPort DPCD 0x00007 (checks whether your monitor advertises Adaptive-Sync over the cable)\n\n"
-        "• Needs password: Yes\n• Changes anything: No (read-only)",
+        "Deep Probe (DPCD)",
+        "Asks for your password once to read two extra details directly from the graphics driver and cable:\n"
+        "• The exact refresh-rate range (Hz) Linux accepted for FreeSync / VRR\n"
+        "• Whether your monitor is actually allowing FreeSync over the DisplayPort cable\n\n"
+        "• Password needed: Yes\n• Changes anything: No (read-only)",
     ),
     "update": (
         "Check for Updates",
-        "Manually checks GitHub once over HTTPS to see if a newer version is available.\n"
-        "Never runs automatically on startup or in the background, and sends no personal data.\n"
-        "If an update exists, you will be asked before anything is downloaded or installed.\n\n"
-        "• Needs password: No (user-space only)\n• Changes anything: Only if you confirm an update",
+        "Checks GitHub once to see if a newer version of this app is out.\n"
+        "Never runs on its own in the background, and never sends personal info.\n\n"
+        "• Password needed: No\n• Changes anything: Only if you click Update Now",
     ),
     "test": (
         "Step 1: Test Fix (RAM-Only)",
-        "Saves an untouched backup of your EDID and a 2-byte patched copy in "
-        "~/.local/state/vrr-doctor/, then loads the patched copy into kernel memory "
-        "(debugfs edid_override) and re-detects your display.\n\n"
+        "Tests a safe 2-byte monitor-info fix in memory only so you can see if FreeSync starts working.\n\n"
+        "• Saves a private backup first.\n"
         "• Your screen will blink once.\n"
-        "• Safe: nothing is written to boot or firmware — rebooting always restores stock state.\n"
-        "• Needs password: Yes",
+        "• Nothing is saved permanently — a simple reboot restores everything.\n"
+        "• Password needed: Yes",
     ),
     "revert": (
         "Revert RAM Test",
-        "Clears the temporary RAM-only EDID override from debugfs and re-detects your "
-        "monitor's native built-in EDID.\n\n"
-        "Why this button stays enabled even when Step 1 is greyed out: after applying Step 1, "
-        "the patched EDID reports range->flags = 0x01 (disabling Step 1), so Revert stays "
-        "available even if you close and reopen the app. Checking debugfs override status "
-        "requires root, so it is kept enabled instead of prompting for your password on startup.\n\n"
-        "• Needs password: Yes\n• Affects permanent /etc/firmware/edid/ install: No",
+        "Undoes the temporary Step 1 test and goes right back to your monitor's built-in settings.\n\n"
+        "Why this stays clickable even when Step 1 is greyed out: once Step 1 is active, your monitor "
+        "looks fixed so Step 1 greys out — keeping Revert clickable lets you undo anytime (even after "
+        "closing and reopening the app) without asking for your password on startup.\n\n"
+        "• Password needed: Yes\n• Touches permanent Step 2 install: No",
     ),
     "persist": (
         "Step 2: Install Permanently…",
-        "Makes the 2-byte EDID override survive reboots and Bazzite updates by:\n"
-        "1. Copying the patched EDID to /etc/firmware/edid/\n"
-        "2. Adding /etc/dracut.conf.d/vrr-doctor-edid.conf so it is bundled into the initramfs\n"
-        "3. Adding firmware_class.path=/etc/firmware and drm.edid_firmware=... via rpm-ostree kargs\n\n"
-        "You will see the exact commands before confirming. A revert script is saved in "
-        "~/.local/state/vrr-doctor/, and your previous GRUB entry stays intact as a fallback.\n\n"
-        "• Needs password: Yes\n• Reboot required: Yes",
+        "Saves the tested 2-byte fix so FreeSync keeps working after reboots and Bazzite updates.\n\n"
+        "You'll see the exact steps before confirming, a backup + revert script is saved automatically, "
+        "and your previous boot entry stays available as a safety net.\n\n"
+        "• Password needed: Yes\n• Reboot needed: Yes",
     ),
     "copy": (
         "Copy Report",
-        "Copies the sanitized markdown report to your clipboard so you can paste it into a "
-        "GitHub issue or forum post (for troubleshooting or confirming a working setup).\n\n"
-        "If Deep Probe has not been run yet, you will be asked if you want to run it first so "
-        "debugfs vrr_range (and DPCD data on DisplayPort) are included.\n\n"
-        "Excluded: serial numbers, usernames, hostnames, home paths, display UUIDs, PCI slots, "
-        "raw cmdline values, and raw EDID bytes.",
+        "Copies a clean, privacy-safe summary of your setup so you can paste it into a GitHub issue "
+        "or Reddit comment (whether asking for help or confirming a monitor works).\n\n"
+        "If you haven't run Deep Probe yet, you'll be asked if you want to run it first so the report "
+        "is complete.\n\n"
+        "Never includes serial numbers, usernames, hostnames, home paths, display UUIDs, PCI slots, "
+        "raw cmdline values, or raw EDID dumps.",
     ),
     "feedback": (
         "Share Report",
-        "Copies the sanitized markdown report to your clipboard and opens the GitHub Issue form "
-        "or the Reddit thread in your default browser — useful both for troubleshooting issues and "
-        "confirming working monitor setups.\n\n"
-        "• Sends nothing automatically — you review the text before pasting/posting.\n"
-        "• No email address required and no personal data is included in the report.",
+        "Copies your privacy-safe report and opens the GitHub Issue form or Reddit thread in your "
+        "browser so you can paste it yourself.\n\n"
+        "• Nothing is sent automatically — you review it before posting.\n"
+        "• No email address or personal info needed.",
     ),
     "klog": (
-        "Scan Kernel VRR Log",
-        "Reads amdgpu_dm_update_freesync_caps fields from dmesg in two modes:\n"
-        "• Scan Existing Logs: instant passive read-only scan (never touches drm.debug).\n"
-        "• Live Capture (Replug): temporarily enables drm.debug bits 0x06 and waits up to 30s for you "
-        "to physically unplug & replug your monitor cable — then restores drm.debug immediately.\n\n"
-        "• Never uses software trigger_hotplug (avoids stuck/dark DisplayPort links).\n"
-        "• Privacy: keeps only numeric/flag fields (no raw dmesg lines, hostnames, or PCI slots).\n"
-        "• Needs password: Yes",
+        "VRR Log (Live Capture)",
+        "Captures the exact yes/no decision your graphics driver makes about FreeSync / VRR when your "
+        "monitor reconnects.\n\n"
+        "How it works:\n"
+        "1. Click VRR Log and enter your password.\n"
+        "2. Unplug and plug back in your monitor cable within 30 seconds.\n"
+        "3. Temporary logging turns right back off automatically.\n\n"
+        "• Safe: uses a real cable replug (never forces a software screen reset).\n"
+        "• Private: saves only simple numbers and flags — no raw logs or personal info.\n"
+        "• Password needed: Yes",
     ),
 }
 
@@ -810,7 +804,7 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_probe.clicked.connect(self.deep_probe)
         toolbar.addWidget(_with_info(self.btn_probe, self, "probe"))
 
-        self.btn_klog = QPushButton("Scan Log")
+        self.btn_klog = QPushButton("VRR Log")
         self.btn_klog.setObjectName("SecondaryBtn")
         self.btn_klog.clicked.connect(self.capture_vrr_log)
         toolbar.addWidget(_with_info(self.btn_klog, self, "klog"))
@@ -1562,35 +1556,23 @@ class VrrDoctorWindow(QMainWindow):
         if not rep or self._busy:
             return
 
-        dlg = StyledDialog(
+        if not _ask_styled_confirm(
             self,
-            window_title="Scan Kernel VRR Log",
-            heading="Choose How to Capture Kernel VRR Logs",
+            title="Capture Live VRR Log",
+            heading="Unplug & Replug Monitor to Capture VRR Log",
             message=(
-                "• Scan Existing Logs: instant passive read-only dmesg scan (never touches drm.debug).\n\n"
-                "• Live Capture (Replug): temporarily enables drm.debug bits 0x06 and waits up to 30s for you "
-                "to physically unplug and reconnect your monitor cable — then restores drm.debug "
-                "immediately. Uses a real cable replug instead of software trigger_hotplug to avoid "
-                "dark/stuck DisplayPort links.\n\n"
-                "Only numeric/flag fields are kept (zero raw dmesg lines)."
+                "This captures the exact reason your graphics driver allows or blocks FreeSync / VRR:\n\n"
+                "1. Enter your password when asked.\n"
+                "2. Unplug and plug back in your monitor cable within 30 seconds.\n"
+                "3. Temporary logging turns right back off automatically.\n\n"
+                "Safe & private: uses a real cable replug (no forced screen reset) and keeps only "
+                "simple numbers and flags — no raw logs or personal info."
             ),
             kind="info",
-            accept_text="Live Capture (Replug)",
-            middle_text="Scan Existing Logs",
+            accept_text="Start Live Capture",
             cancel_text="Cancel",
-            default_accept=False,
-            min_width=520,
-        )
-        rc = dlg.exec()
-        if rc == 2:
-            wait_for_replug = False
-            title = "Scanning Existing VRR Logs"
-            initial = "Waiting for administrator authorization…"
-        elif rc == QDialog.DialogCode.Accepted:
-            wait_for_replug = True
-            title = "Live Kernel VRR Capture"
-            initial = "Waiting for administrator authorization…"
-        else:
+            min_width=500,
+        ):
             return
 
         def _on_ok(log_data: dict[str, Any]) -> None:
@@ -1599,50 +1581,43 @@ class VrrDoctorWindow(QMainWindow):
                 self._render_selected()
                 _show_styled_message(
                     self,
-                    title="drm.debug Restore Warning",
-                    heading="Check drm.debug Setting",
+                    title="Logging Restore Warning",
+                    heading="Turn Temporary Logging Off Manually",
                     message=(
-                        "Could not automatically restore /sys/module/drm/parameters/debug after "
-                        "live capture. You can reset it safely with:\n\n"
+                        "Temporary graphics logging could not be turned back off automatically. "
+                        "Run this command to reset it safely:\n\n"
                         "echo 0 | sudo tee /sys/module/drm/parameters/debug"
                     ),
                     kind="warning",
                 )
-                self.statusBar().showMessage("WARNING: failed to restore drm.debug — see notice.")
+                self.statusBar().showMessage("WARNING: could not turn temporary logging back off — see notice.")
                 return
             if log_data.get("replug_detected") is False and rep.kernel_vrr_log is not None and rep.kernel_vrr_log.get("saw_caps_line"):
-                self.statusBar().showMessage("No cable replug detected within 30s — kept previous log; drm.debug restored.")
+                self.statusBar().showMessage("No cable replug detected within 30s — kept previous log; logging turned off.")
                 return
             apply_kernel_vrr_log(rep, log_data)
             self._render_selected()
             if log_data.get("replug_detected") is False:
-                self.statusBar().showMessage("No cable replug detected within 30s — drm.debug restored.")
-            elif wait_for_replug:
-                self.statusBar().showMessage("Live kernel VRR capture complete — drm.debug restored.")
+                self.statusBar().showMessage("No cable replug detected within 30s — logging turned back off.")
             else:
-                self.statusBar().showMessage("Scanned existing kernel VRR logs (read-only).")
+                self.statusBar().showMessage("VRR log captured — temporary logging turned back off.")
 
         def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):
-                self.statusBar().showMessage("Kernel log scan cancelled — nothing changed.")
+                self.statusBar().showMessage("VRR log cancelled — nothing changed.")
                 return
             _show_styled_message(
                 self,
-                title="Kernel Log Scan Failed",
-                heading="Could Not Scan Log",
+                title="VRR Log Failed",
+                heading="Could Not Capture VRR Log",
                 message=_format_exc(exc),
                 kind="warning",
             )
 
         self._start_task(
-            title,
-            initial,
-            lambda cb: capture_kernel_vrr_log(
-                rep,
-                use_pkexec=True,
-                wait_for_replug=wait_for_replug,
-                progress_cb=cb,
-            ),
+            "Live VRR Log",
+            "Waiting for administrator authorization…",
+            lambda cb: capture_kernel_vrr_log(rep, use_pkexec=True, progress_cb=cb),
             _on_ok,
             _on_err,
         )
