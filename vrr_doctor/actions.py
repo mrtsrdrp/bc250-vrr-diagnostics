@@ -108,6 +108,15 @@ def _clean_stage(text: str) -> str:
 
 def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
     try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
         proc.kill()
     except OSError:
         pass
@@ -628,3 +637,107 @@ def apply_bazzite_persistent(
             )
         )
     return stdout_text.strip()
+
+
+def capture_kernel_vrr_log(
+    rep: ConnectorReport,
+    use_pkexec: bool = False,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """Opt-in capture of amdgpu VRR decision lines during a single hotplug.
+
+    Saves and always restores /sys/module/drm/parameters/debug in try...finally.
+    Returns ONLY strict allowlisted numeric/flag fields (never raw dmesg text).
+    """
+    card_num, short_name = _validate_card_and_conn(rep.card, rep.short_name)
+    runner = _priv_runner(use_pkexec)
+    prefix = _new_stage_prefix()
+
+    if progress_cb is not None:
+        progress_cb("Waiting for administrator authorization…")
+
+    helper = (
+        "import json, os, pathlib, re, shutil, signal, subprocess, sys, time\n"
+        "def _on_term(_sig, _frm): raise SystemExit(143)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "card_num, conn, pfx = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "def _st(m): print(pfx + m, flush=True)\n"
+        "dbg = pathlib.Path('/sys/module/drm/parameters/debug')\n"
+        "hp = pathlib.Path(f'/sys/kernel/debug/dri/{card_num}/{conn}/trigger_hotplug')\n"
+        "if not dbg.is_file() or not hp.is_file():\n"
+        "    raise RuntimeError('Required debugfs/drm.debug interface is unavailable')\n"
+        "dmesg = '/usr/bin/dmesg' if os.path.exists('/usr/bin/dmesg') else (shutil.which('dmesg') or '/bin/dmesg')\n"
+        "orig = dbg.read_text(encoding='utf-8', errors='replace').strip()\n"
+        "orig_int = int(orig, 0) if orig else 0\n"
+        "res = {'saw_caps_line': False}\n"
+        "_st('Enabling drm.debug=0x14 temporarily…')\n"
+        "try:\n"
+        "    before = subprocess.check_output([dmesg, '--time-format=raw'], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10).splitlines()\n"
+        "    marker = before[-1] if before else ''\n"
+        "    dbg.write_text(str(orig_int | 0x14), encoding='utf-8')\n"
+        "    _st(f'Triggering hotplug on {conn} (screen will blink once)…')\n"
+        "    hp.write_text('1', encoding='utf-8')\n"
+        "    time.sleep(1.5)\n"
+        "    after = subprocess.check_output([dmesg, '--time-format=raw'], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10).splitlines()\n"
+        "    start = 0\n"
+        "    if marker:\n"
+        "        for idx in range(len(after) - 1, -1, -1):\n"
+        "            if after[idx] == marker:\n"
+        "                start = idx + 1\n"
+        "                break\n"
+        "    for ln in after[start:]:\n"
+        "        if 'amdgpu_dm_update_freesync_caps' not in ln and 'amdgpu_dm_get_freesync_config_for_crtc' not in ln:\n"
+        "            continue\n"
+        "        res['saw_caps_line'] = True\n"
+        "        m = re.search(r'\\bsignal=(\\d{1,6})', ln, re.ASCII)\n"
+        "        if m: res['signal'] = min(int(m.group(1)), 100000)\n"
+        "        m = re.search(r'\\bhdmi_vrr=(\\d{1,6})', ln, re.ASCII)\n"
+        "        if m: res['hdmi_vrr'] = min(int(m.group(1)), 100000)\n"
+        "        m = re.search(r'\\bmrange\\[(\\d{1,6})-(\\d{1,6})\\]', ln, re.ASCII)\n"
+        "        if m:\n"
+        "            res['mrange_min'] = min(int(m.group(1)), 100000)\n"
+        "            res['mrange_max'] = min(int(m.group(2)), 100000)\n"
+        "        m = re.search(r'hdmi\\.vrr_cap\\[sup=(\\d{1,6})\\s+min=(\\d{1,6})\\s+max=(\\d{1,6})\\]', ln, re.ASCII)\n"
+        "        if m:\n"
+        "            res['hdmi_vrr_sup'] = min(int(m.group(1)), 100000)\n"
+        "            res['hdmi_vrr_min'] = min(int(m.group(2)), 100000)\n"
+        "            res['hdmi_vrr_max'] = min(int(m.group(3)), 100000)\n"
+        "        m = re.search(r'\\bvrr_capable=(\\d{1,6})\\s+min_vfreq=(\\d{1,6})\\s+max_vfreq=(\\d{1,6})', ln, re.ASCII)\n"
+        "        if m:\n"
+        "            res['vrr_capable'] = min(int(m.group(1)), 100000)\n"
+        "            res['min_vfreq'] = min(int(m.group(2)), 100000)\n"
+        "            res['max_vfreq'] = min(int(m.group(3)), 100000)\n"
+        "finally:\n"
+        "    _st('Restoring original drm.debug value…')\n"
+        "    try:\n"
+        "        dbg.write_text(str(orig_int), encoding='utf-8')\n"
+        "    except OSError as exc:\n"
+        "        print(f'WARNING: failed to restore drm.debug to {orig_int}: {exc}', file=sys.stderr, flush=True)\n"
+        "print(json.dumps(res), flush=True)\n"
+    )
+    cmd = [runner, _python_exe(), "-I", "-c", helper, card_num, short_name, prefix]
+    stdout_text, _ = _run_with_progress(cmd, timeout=90, progress_cb=progress_cb, stage_prefix=prefix)
+    allowed_ints = (
+        "signal",
+        "hdmi_vrr",
+        "mrange_min",
+        "mrange_max",
+        "hdmi_vrr_sup",
+        "hdmi_vrr_min",
+        "hdmi_vrr_max",
+        "vrr_capable",
+        "min_vfreq",
+        "max_vfreq",
+    )
+    try:
+        payload = json.loads(stdout_text.strip().splitlines()[-1])
+        if not isinstance(payload, dict):
+            raise ValueError("Expected JSON object")
+    except (IndexError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Could not parse kernel VRR log capture output.") from exc
+    cleaned: dict[str, Any] = {"saw_caps_line": bool(payload.get("saw_caps_line"))}
+    for key in allowed_ints:
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 100000:
+            cleaned[key] = val
+    return cleaned

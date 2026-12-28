@@ -17,11 +17,15 @@ from vrr_doctor.core import (
     _max_displayid_hfreq_khz,
     _md_safe,
     _parse_amd_vsdb,
+    _parse_hdmi_forum_vsdb,
+    _read_gnome_vrr_enabled,
     analyze_edid,
+    apply_kernel_vrr_log,
     apply_privileged_probe,
     build_overview_items,
     build_sanitized_report,
     carry_forward_probe,
+    parse_freesync_dmesg,
     patch_edid_range_flag,
 )
 
@@ -392,7 +396,7 @@ class TestVrrDoctorCore(unittest.TestCase):
         basic = [i for i in before if i.section == "basic"]
         probe = [i for i in before if i.section == "probe"]
         self.assertTrue(len(basic) >= 5)
-        self.assertEqual([i.key for i in probe], ["probe_vrr_range", "probe_dpcd_base", "probe_dpcd_ext"])
+        self.assertEqual([i.key for i in probe], ["probe_vrr_range", "probe_dpcd_base", "probe_dpcd_ext", "probe_kernel_log"])
         self.assertTrue(all(i.level == "pending" for i in probe))
         for it in before:
             self.assertTrue(it.label and it.summary and it.what_it_is and it.what_it_means)
@@ -414,7 +418,8 @@ class TestVrrDoctorCore(unittest.TestCase):
             {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_rev": 0x12, "dpcd_max_downspread": 0xC0, "dpcd_ext_max_downspread": 0xC0},
         )
         p_ok = {i.key: i for i in build_overview_items(rep) if i.section == "probe"}
-        self.assertTrue(all(i.level == "ok" for i in p_ok.values()))
+        self.assertTrue(all(i.level == "ok" for k, i in p_ok.items() if k != "probe_kernel_log"))
+        self.assertEqual(p_ok["probe_kernel_log"].level, "pending")
 
         # Extended cap absent (normal DP 1.2) -> info; disagreement -> warn
         apply_privileged_probe(rep, {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_max_downspread": 0xC0})
@@ -459,6 +464,178 @@ class TestVrrDoctorCore(unittest.TestCase):
         missing_map = {i.key: i for i in build_overview_items(rep)}
         self.assertEqual(missing_map["edid_missing"].level, "error")
         self.assertEqual(missing_map["connection"].level, "warn")
+
+    def test_hdmi_forum_vsdb_parser(self) -> None:
+        def _cta_hf(vrr_min: int, vrr_max: int, include_max: bool = True) -> bytes:
+            blk = bytearray(128)
+            blk[0] = 0x02
+            blk[1] = 0x03
+            length = 10 if include_max else 9
+            blk[2] = 4 + 1 + length
+            blk[4] = (3 << 5) | length
+            blk[5:8] = b"\xd8\x5d\xc4"  # HDMI Forum OUI LE
+            blk[8] = 0x01  # version
+            blk[13] = (vrr_min & 0x3F) | (((vrr_max >> 8) & 0x03) << 6)
+            if include_max:
+                blk[14] = vrr_max & 0xFF
+            blk[0x7F] = (256 - (sum(blk[:0x7F]) % 256)) % 256
+            return bytes(blk)
+
+        self.assertEqual(_parse_hdmi_forum_vsdb(_cta_hf(40, 120)), (True, 40, 120))
+        self.assertEqual(_parse_hdmi_forum_vsdb(_cta_hf(48, 0)), (True, 48, None))
+        self.assertEqual(_parse_hdmi_forum_vsdb(_cta_hf(40, 0, include_max=False)), (True, 40, None))
+        # Invalid vrr_min > 48 or vrr_max < 100, plus 10-bit max (1023), truncated/malformed blocks
+        self.assertEqual(_parse_hdmi_forum_vsdb(_cta_hf(60, 120)), (False, None, None))
+        self.assertEqual(_parse_hdmi_forum_vsdb(_cta_hf(40, 75)), (False, None, None))
+        self.assertEqual(_parse_hdmi_forum_vsdb(_cta_hf(40, 1023)), (True, 40, 1023))
+        self.assertEqual(_parse_hdmi_forum_vsdb(b"\x02\x03"), (False, None, None))
+
+        # Native DP + HF-VSDB-only must NOT claim "AMD FreeSync VSDB is used over HDMI"
+        base_dp = bytearray(_make_synthetic_edid(revision=4, range_flags=0x01))
+        base_dp[0x7E] = 1
+        base_dp[0x7F] = (256 - (sum(base_dp[:0x7F]) % 256)) % 256
+        dp_hf_rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["3840x2160"], vrr_capable=0, max_bpc=10,
+            colorspace="Default", subconnector="Native", hdr_metadata_active=False,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=None, edid=analyze_edid(bytes(base_dp) + _cta_hf(40, 120)),
+            edid_path="", dp_aux_path=None, findings=[],
+        )
+        dp_hf_item = {i.key: i for i in build_overview_items(dp_hf_rep)}["edid_ext_vrr"]
+        self.assertIn("HDMI Forum VRR (HF-VSDB)", dp_hf_item.what_it_means)
+        self.assertNotIn("AMD FreeSync VSDB", dp_hf_item.what_it_means)
+
+        # analyze_edid records HF-VSDB and PCON copy avoids misleading "native DisplayPort"
+        base = bytearray(_make_synthetic_edid(revision=3, continuous_freq=False, range_flags=0x00))
+        base[0x7E] = 1
+        base[0x7F] = (256 - (sum(base[:0x7F]) % 256)) % 256
+        info = analyze_edid(bytes(base) + _cta_hf(40, 120))
+        self.assertTrue(info.has_hdmi_forum_vrr)
+        self.assertEqual((info.hf_vrr_min_hz, info.hf_vrr_max_hz), (40, 120))
+        self.assertFalse(info.patchable_range_flag)
+
+        pcon_rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["3840x2160"], vrr_capable=0, max_bpc=10,
+            colorspace="BT2020_RGB", subconnector="HDMI", hdr_metadata_active=True,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=None, edid=info, edid_path="", dp_aux_path=None, findings=[],
+        )
+        items = {i.key: i for i in build_overview_items(pcon_rep)}
+        self.assertIn("HF-VSDB (40–120 Hz)", items["edid_ext_vrr"].summary)
+        self.assertIn("PCON", items["edid_ext_vrr"].what_it_means)
+        self.assertNotIn("ignores it on native DisplayPort", items["edid_ext_vrr"].what_it_means)
+
+    def test_gnome_vrr_detection_and_overview_row(self) -> None:
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE"}):
+            self.assertIsNone(_read_gnome_vrr_enabled())
+        with (
+            mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}),
+            mock.patch("vrr_doctor.core.shutil.which", return_value="/usr/bin/gsettings"),
+            mock.patch("vrr_doctor.core.subprocess.check_output", return_value="['variable-refresh-rate']\n"),
+        ):
+            self.assertTrue(_read_gnome_vrr_enabled())
+        with (
+            mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "ubuntu:GNOME"}),
+            mock.patch("vrr_doctor.core.shutil.which", return_value="/usr/bin/gsettings"),
+            mock.patch("vrr_doctor.core.subprocess.check_output", return_value='["variable-refresh-rate"]\n'),
+        ):
+            self.assertTrue(_read_gnome_vrr_enabled())
+        with (
+            mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}),
+            mock.patch("vrr_doctor.core.shutil.which", return_value="/usr/bin/gsettings"),
+            mock.patch("vrr_doctor.core.subprocess.check_output", return_value="['not-variable-refresh-rate']\n"),
+        ):
+            self.assertFalse(_read_gnome_vrr_enabled())
+        with (
+            mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}),
+            mock.patch("vrr_doctor.core.shutil.which", return_value=None),
+        ):
+            self.assertIsNone(_read_gnome_vrr_enabled())
+
+        sys_off = SystemInfo("Bazzite", "7.3", True, True, False, "wayland", "GNOME", [], False, [], gnome_vrr_enabled=False)
+        edid = analyze_edid(_make_synthetic_edid(range_flags=0x01))
+        rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["3840x2160"], vrr_capable=0, max_bpc=10,
+            colorspace="Default", subconnector="Native", hdr_metadata_active=False,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=None, edid=edid, edid_path="", dp_aux_path=None, findings=[],
+        )
+        items = {i.key: i for i in build_overview_items(rep, sys_info=sys_off)}
+        self.assertEqual(items["gnome_vrr"].level, "warn")
+        self.assertIn("gsettings set org.gnome.mutter", items["gnome_vrr"].what_it_means)
+        self.assertIn("GNOME VRR experimental feature:** `disabled`", build_sanitized_report(sys_off, [rep]))
+
+    def test_parse_freesync_dmesg_sanitizes_and_carries_forward(self) -> None:
+        raw = (
+            "[ 10.1] host-secret amdgpu 0000:01:00.0: [drm:amdgpu_dm_update_freesync_caps [amdgpu]] "
+            "VRR: enter signal=32 hdmi_vrr=0 mrange[0-0] hdmi.vrr_cap[sup=0 min=0 max=0]\n"
+            "[ 10.2] host-secret amdgpu 0000:01:00.0: [drm:amdgpu_dm_update_freesync_caps [amdgpu]] "
+            "VRR: caps result: vrr_capable=0 min_vfreq=0 max_vfreq=0\n"
+            "[ 10.3] unrelated SECRET_HOSTNAME /home/alice/file\n"
+        )
+        parsed = parse_freesync_dmesg(raw)
+        self.assertTrue(parsed["saw_caps_line"])
+        self.assertEqual(parsed["signal"], 32)
+        self.assertEqual(parsed["hdmi_vrr"], 0)
+        self.assertEqual(parsed["mrange_min"], 0)
+        self.assertEqual(parsed["mrange_max"], 0)
+        self.assertEqual(parsed["vrr_capable"], 0)
+        self.assertNotIn("host-secret", str(parsed))
+        self.assertNotIn("0000:01:00.0", str(parsed))
+        self.assertNotIn("SECRET_HOSTNAME", str(parsed))
+
+        edid = analyze_edid(_make_synthetic_edid(range_flags=0x01))
+        sys_info = SystemInfo("Bazzite", "7.3", True, True, False, "wayland", "GNOME", [], False, [])
+        rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["3840x2160"], vrr_capable=0, max_bpc=10,
+            colorspace="Default", subconnector="HDMI", hdr_metadata_active=False,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=None, edid=edid, edid_path="", dp_aux_path=None, findings=[],
+        )
+        apply_kernel_vrr_log(rep, {**parsed, "bogus": "LEAK", "min_vfreq": True, "max_vfreq": 999999})
+        self.assertNotIn("bogus", rep.kernel_vrr_log)
+        self.assertNotIn("min_vfreq", rep.kernel_vrr_log)
+        self.assertNotIn("max_vfreq", rep.kernel_vrr_log)
+        md = build_sanitized_report(sys_info, [rep])
+        self.assertIn("Kernel VRR log:", md)
+        self.assertIn("signal=32", md)
+        self.assertNotIn("LEAK", md)
+
+        # Carry-forward preserves kernel_vrr_log even if probe_executed is False
+        new_rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["3840x2160"], vrr_capable=0, max_bpc=10,
+            colorspace="Default", subconnector="HDMI", hdr_metadata_active=False,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=None, edid=edid, edid_path="", dp_aux_path=None, findings=[],
+        )
+        self.assertTrue(carry_forward_probe(rep, new_rep))
+        self.assertEqual(new_rep.kernel_vrr_log["signal"], 32)
+        self.assertTrue(new_rep.probe_cached)
+
+        # Negative carry-forward test: different EDID drops kernel_vrr_log too
+        other_edid = analyze_edid(_make_synthetic_edid(range_flags=0x00))
+        diff_rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["3840x2160"], vrr_capable=0, max_bpc=10,
+            colorspace="Default", subconnector="HDMI", hdr_metadata_active=False,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy=None, edid=other_edid, edid_path="", dp_aux_path=None, findings=[],
+        )
+        self.assertFalse(carry_forward_probe(rep, diff_rep))
+        self.assertIsNone(diff_rep.kernel_vrr_log)
 
     def test_root_edid_validator_rejects_symlinks_and_bad_edid(self) -> None:
         ns: dict = {}

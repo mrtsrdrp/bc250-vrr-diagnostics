@@ -35,6 +35,7 @@ from .actions import (
     apply_bazzite_persistent,
     apply_runtime_test,
     build_bazzite_install_plan,
+    capture_kernel_vrr_log,
     make_edid_filename,
     prepare_patch_bundle,
     revert_runtime_test,
@@ -44,6 +45,7 @@ from .core import (
     ConnectorReport,
     OverviewItem,
     SystemInfo,
+    apply_kernel_vrr_log,
     apply_privileged_probe,
     build_overview_items,
     build_sanitized_report,
@@ -298,6 +300,15 @@ _INFO_TEXTS = {
         "confirming working monitor setups.\n\n"
         "• Sends nothing automatically — you review the text before pasting/posting.\n"
         "• No email address required and no personal data is included in the report.",
+    ),
+    "klog": (
+        "Capture Kernel VRR Log",
+        "Temporarily sets drm.debug=0x14 during a single display hotplug to capture why amdgpu "
+        "accepted or rejected VRR (useful for EDID 1.3 or DP-to-HDMI PCON adapters).\n\n"
+        "• Your screen will blink once.\n"
+        "• Safe: restores the original drm.debug value immediately afterward (try...finally).\n"
+        "• Privacy: keeps only numeric/flag fields (no raw dmesg lines, hostnames, or PCI slots).\n"
+        "• Needs password: Yes",
     ),
 }
 
@@ -581,7 +592,12 @@ def _make_stat_tile(title: str, value: str) -> QFrame:
     return tile
 
 
-def _make_section_header(title: str, pill_text: str = "", pill_color: str = "#94a3b8") -> QWidget:
+def _make_section_header(
+    title: str,
+    pill_text: str = "",
+    pill_color: str = "#94a3b8",
+    action_widget: Optional[QWidget] = None,
+) -> QWidget:
     row = QWidget()
     lay = QHBoxLayout(row)
     lay.setContentsMargins(2, 4, 2, 1)
@@ -591,6 +607,8 @@ def _make_section_header(title: str, pill_text: str = "", pill_color: str = "#94
     lbl.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #94a3b8;")
     lay.addWidget(lbl)
     lay.addStretch(1)
+    if action_widget is not None:
+        lay.addWidget(action_widget)
     if pill_text:
         pill = QLabel(pill_text)
         pill.setTextFormat(Qt.TextFormat.PlainText)
@@ -663,7 +681,7 @@ def _make_info_btn(parent: QWidget, info_key: str) -> QPushButton:
     btn = QPushButton("i")
     btn.setObjectName("InfoBtn")
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    btn.setToolTip(text)
+    btn.setToolTip(html.escape(text, quote=True).replace("\n", "<br>"))
     btn.setAccessibleName(f"Info about {title}")
     btn.clicked.connect(
         lambda: _show_styled_message(parent, title="About This Action", heading=title, message=text, kind="info", accept_text="Got It")
@@ -723,6 +741,7 @@ class VrrDoctorWindow(QMainWindow):
         self.connectors: list[ConnectorReport] = []
         # Keyed by connector name (e.g. "card1-DP-1") to prevent cross-monitor mix-ups
         self.bundles: dict[str, tuple[Path, Path]] = {}
+        self.btn_klog: Optional[QPushButton] = None
         self._running_threads: set[QThread] = set()
         self._closing = False
         self._busy = False
@@ -995,6 +1014,8 @@ class VrrDoctorWindow(QMainWindow):
             self.btn_help_reddit.setEnabled(False)
             self.btn_rep_github.setEnabled(False)
             self.btn_rep_reddit.setEnabled(False)
+            if self.btn_klog is not None:
+                self.btn_klog.setEnabled(False)
             return
 
         rep = self._current_connector()
@@ -1008,6 +1029,8 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_help_reddit.setEnabled(has_rep)
         self.btn_rep_github.setEnabled(has_rep)
         self.btn_rep_reddit.setEnabled(has_rep)
+        if self.btn_klog is not None:
+            self.btn_klog.setEnabled(has_rep)
         if not has_rep or rep is None:
             self.btn_test.setEnabled(False)
             self.btn_revert.setEnabled(False)
@@ -1183,6 +1206,7 @@ class VrrDoctorWindow(QMainWindow):
         self._start_task("Scanning Displays", "Inspecting system & kernel info…", _do_scan, _on_ok, _on_err)
 
     def _render_selected(self) -> None:
+        self.btn_klog = None
         self._clear_layout(self.stats_row)
         self._clear_layout(self.findings_lay)
 
@@ -1266,7 +1290,7 @@ class VrrDoctorWindow(QMainWindow):
         self.stats_row.addWidget(_make_stat_tile("Range Flag", flag_str))
         self.stats_row.addWidget(_make_stat_tile("Color / HDR", color_str))
 
-        overview_items = build_overview_items(rep)
+        overview_items = build_overview_items(rep, sys_info=self.sys_info)
         basic_items = [it for it in overview_items if it.section == "basic"]
         probe_items = [it for it in overview_items if it.section == "probe"]
 
@@ -1280,11 +1304,19 @@ class VrrDoctorWindow(QMainWindow):
             probe_pill, probe_color = "Cached · re-run after OSD changes", "#38bdf8"
         else:
             probe_pill, probe_color = "Updated", "#22c55e"
+        klog_btn = QPushButton("Capture Log")
+        klog_btn.setObjectName("SecondaryBtn")
+        klog_btn.setStyleSheet("padding: 2px 9px; font-size: 11px;")
+        klog_btn.setEnabled(not self._busy)
+        klog_btn.clicked.connect(self.capture_vrr_log)
+        self.btn_klog = klog_btn
+        klog_wrap = _with_info(klog_btn, self, "klog")
         self.findings_lay.addWidget(
             _make_section_header(
                 "Deep Probe Checks · Root Read-Only",
                 pill_text=probe_pill,
                 pill_color=probe_color,
+                action_widget=klog_wrap,
             )
         )
         for item in probe_items:
@@ -1527,6 +1559,53 @@ class VrrDoctorWindow(QMainWindow):
             "Deep Probe",
             "Waiting for administrator authorization…",
             lambda cb: run_privileged_probe(rep, use_pkexec=True, progress_cb=cb),
+            _on_ok,
+            _on_err,
+        )
+
+    def capture_vrr_log(self) -> None:
+        rep = self._current_connector()
+        if not rep or self._busy:
+            return
+        if not _ask_styled_confirm(
+            self,
+            title="Capture Kernel VRR Log",
+            heading=f"Capture amdgpu VRR Decision on {rep.short_name}?",
+            message=(
+                "Temporarily sets drm.debug=0x14 during one display hotplug so amdgpu logs why it "
+                "accepted or rejected VRR.\n\n"
+                "• Your screen will blink once.\n"
+                "• The original drm.debug value is restored immediately afterward.\n"
+                "• Only numeric/flag fields are kept (no raw dmesg lines, hostnames, or PCI slots)."
+            ),
+            kind="question",
+            accept_text="Capture Log",
+            cancel_text="Cancel",
+            min_width=490,
+        ):
+            return
+
+        def _on_ok(log_data: dict[str, Any]) -> None:
+            apply_kernel_vrr_log(rep, log_data)
+            self._render_selected()
+            self.statusBar().showMessage("Captured sanitized kernel VRR decision fields.")
+
+        def _on_err(exc: Exception) -> None:
+            if _is_auth_cancelled(exc):
+                self.statusBar().showMessage("Kernel log capture cancelled — nothing changed.")
+                return
+            _show_styled_message(
+                self,
+                title="Kernel Log Capture Failed",
+                heading="Could Not Capture Log",
+                message=_format_exc(exc),
+                kind="warning",
+            )
+
+        self._start_task(
+            "Capturing Kernel VRR Log",
+            "Waiting for administrator authorization…",
+            lambda cb: capture_kernel_vrr_log(rep, use_pkexec=True, progress_cb=cb),
             _on_ok,
             _on_err,
         )

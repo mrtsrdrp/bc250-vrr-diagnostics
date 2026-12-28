@@ -109,6 +109,9 @@ class EdidAnalysis:
     patchable_range_flag: bool
     patch_reason: str
     sha256: str
+    has_hdmi_forum_vrr: bool = False
+    hf_vrr_min_hz: Optional[int] = None
+    hf_vrr_max_hz: Optional[int] = None
 
 
 @dataclasses.dataclass
@@ -138,6 +141,7 @@ class ConnectorReport:
     dp_aux_path: Optional[str]
     findings: list[tuple[str, str]]  # (level: ok|warn|error|info, message)
     probe_cached: bool = False
+    kernel_vrr_log: Optional[dict[str, Any]] = None
 
 
 @dataclasses.dataclass
@@ -152,6 +156,7 @@ class SystemInfo:
     gpu_summary: list[str]
     edid_firmware_override_active: bool
     cmdline_issues: list[str]
+    gnome_vrr_enabled: Optional[bool] = None
 
 
 @dataclasses.dataclass
@@ -219,6 +224,88 @@ def _parse_amd_vsdb(block: bytes) -> tuple[bool, Optional[int], Optional[int], O
                 return True, min_hz, max_hz, caps
         i += 1 + length
     return False, None, None, None
+
+
+def _parse_hdmi_forum_vsdb(block: bytes) -> tuple[bool, Optional[int], Optional[int]]:
+    """Parse HDMI 2.1 Forum VSDB (OUI C4-5D-D8) VRRmin/VRRmax matching Linux drm_edid.c."""
+    if len(block) < 128 or block[0] != 0x02:
+        return False, None, None
+    dtd_start = block[2]
+    if dtd_start < 4 or dtd_start > 127:
+        return False, None, None
+    i = 4
+    while i < dtd_start:
+        header = block[i]
+        tag = (header >> 5) & 0x07
+        length = header & 0x1F
+        if i + 1 + length > dtd_start:
+            break
+        payload = block[i + 1 : i + 1 + length]
+        # HDMI Forum OUI C4-5D-D8 stored little-endian: d8 5d c4
+        # drm_edid.c: db[9] == payload[8] (VRRmin bits 5:0, VRRmax[9:8] bits 7:6), db[10] == payload[9] (VRRmax[7:0])
+        if tag == 3 and len(payload) >= 9 and payload[0] == 0xD8 and payload[1] == 0x5D and payload[2] == 0xC4:
+            vrr_min = payload[8] & 0x3F
+            vrr_max = ((payload[8] & 0xC0) << 2) | payload[9] if len(payload) >= 10 else 0
+            if 0 < vrr_min <= 48 and (vrr_max == 0 or vrr_max >= 100):
+                return True, vrr_min, (vrr_max if vrr_max > 0 else None)
+        i += 1 + length
+    return False, None, None
+
+
+def parse_freesync_dmesg(raw_text: str) -> dict[str, Any]:
+    """Extract only strict allowlisted numeric/flag fields from amdgpu VRR kernel log lines.
+
+    Never returns raw dmesg text, timestamps, PCI slots, or hostnames.
+    """
+    res: dict[str, Any] = {"saw_caps_line": False}
+    for line in raw_text.splitlines():
+        if "amdgpu_dm_update_freesync_caps" not in line and "amdgpu_dm_get_freesync_config_for_crtc" not in line:
+            continue
+        res["saw_caps_line"] = True
+        m = re.search(r"\bsignal=(\d{1,6})", line, re.ASCII)
+        if m:
+            res["signal"] = min(int(m.group(1)), 100000)
+        m = re.search(r"\bhdmi_vrr=(\d{1,6})", line, re.ASCII)
+        if m:
+            res["hdmi_vrr"] = min(int(m.group(1)), 100000)
+        m = re.search(r"\bmrange\[(\d{1,6})-(\d{1,6})\]", line, re.ASCII)
+        if m:
+            res["mrange_min"] = min(int(m.group(1)), 100000)
+            res["mrange_max"] = min(int(m.group(2)), 100000)
+        m = re.search(r"hdmi\.vrr_cap\[sup=(\d{1,6})\s+min=(\d{1,6})\s+max=(\d{1,6})\]", line, re.ASCII)
+        if m:
+            res["hdmi_vrr_sup"] = min(int(m.group(1)), 100000)
+            res["hdmi_vrr_min"] = min(int(m.group(2)), 100000)
+            res["hdmi_vrr_max"] = min(int(m.group(3)), 100000)
+        m = re.search(r"\bvrr_capable=(\d{1,6})\s+min_vfreq=(\d{1,6})\s+max_vfreq=(\d{1,6})", line, re.ASCII)
+        if m:
+            res["vrr_capable"] = min(int(m.group(1)), 100000)
+            res["min_vfreq"] = min(int(m.group(2)), 100000)
+            res["max_vfreq"] = min(int(m.group(3)), 100000)
+    return res
+
+
+def _format_kernel_vrr_log(log_data: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if "signal" in log_data:
+        parts.append(f"signal={int(log_data['signal'])}")
+    if "hdmi_vrr" in log_data:
+        parts.append(f"hdmi_vrr={int(log_data['hdmi_vrr'])}")
+    if "mrange_min" in log_data and "mrange_max" in log_data:
+        parts.append(f"mrange[{int(log_data['mrange_min'])}-{int(log_data['mrange_max'])}]")
+    if "hdmi_vrr_sup" in log_data:
+        hmin = int(log_data.get("hdmi_vrr_min", 0))
+        hmax = int(log_data.get("hdmi_vrr_max", 0))
+        parts.append(f"hdmi.vrr_cap[sup={int(log_data['hdmi_vrr_sup'])} {hmin}-{hmax}]")
+    if "vrr_capable" in log_data:
+        cmin = int(log_data.get("min_vfreq", 0))
+        cmax = int(log_data.get("max_vfreq", 0))
+        parts.append(f"caps: vrr_capable={int(log_data['vrr_capable'])} {cmin}-{cmax} Hz")
+    if parts:
+        return ", ".join(parts)
+    if log_data.get("saw_caps_line"):
+        return "Caps function ran (no structured fields logged by this kernel)"
+    return "No amdgpu VRR decision lines logged by this kernel"
 
 
 def _has_displayid_vrr(edid: bytes) -> bool:
@@ -322,6 +409,7 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
                 )
 
     has_vsdb, vsdb_min, vsdb_max, vsdb_caps = False, None, None, None
+    has_hf_vrr, hf_min, hf_max = False, None, None
     extension_blocks: list[str] = []
     ext_count = data[0x7E]
     for blk in range(1, min(ext_count + 1, blocks)):
@@ -332,6 +420,9 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
             found, mn, mx, caps = _parse_amd_vsdb(ext)
             if found and not has_vsdb:
                 has_vsdb, vsdb_min, vsdb_max, vsdb_caps = found, mn, mx, caps
+            hf_found, h_mn, h_mx = _parse_hdmi_forum_vsdb(ext)
+            if hf_found and not has_hf_vrr:
+                has_hf_vrr, hf_min, hf_max = hf_found, h_mn, h_mx
         elif tag == 0x70:
             ver_maj = (ext[1] >> 4) & 0x0F
             ver_min = ext[1] & 0x0F
@@ -386,6 +477,9 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
         patchable_range_flag=patchable,
         patch_reason=reason,
         sha256=hashlib.sha256(data).hexdigest(),
+        has_hdmi_forum_vrr=has_hf_vrr,
+        hf_vrr_min_hz=hf_min,
+        hf_vrr_max_hz=hf_max,
     )
 
 
@@ -520,6 +614,25 @@ def _check_cmdline_issues(cmdline: str) -> list[str]:
     return issues
 
 
+def _read_gnome_vrr_enabled() -> Optional[bool]:
+    desktop_tokens = [t.strip() for t in os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":") if t.strip()]
+    if "gnome" not in desktop_tokens:
+        return None
+    if not shutil.which("gsettings"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.mutter", "experimental-features"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        tokens = {m.group(2) for m in re.finditer(r"""(['"])([^'"]+)\1""", out)}
+        return "variable-refresh-rate" in tokens
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
 def scan_system() -> SystemInfo:
     """Gather minimal, non-identifying system metadata."""
     os_pretty = "Linux"
@@ -555,6 +668,7 @@ def scan_system() -> SystemInfo:
         gpu_summary=_detect_gpu_summary(),
         edid_firmware_override_active=edid_fw_active,
         cmdline_issues=_check_cmdline_issues(cmdline),
+        gnome_vrr_enabled=_read_gnome_vrr_enabled(),
     )
 
 
@@ -634,13 +748,27 @@ def _build_findings(rep: ConnectorReport) -> list[tuple[str, str]]:
         else:
             findings.append(("warn", "No base EDID Display Range Limits (0xFD) descriptor found."))
 
+        is_pcon = rep.subconnector == "HDMI" and rep.short_name.startswith("DP-")
         if rep.edid.has_amd_vsdb:
+            caps_str = f", caps=0x{rep.edid.amd_vsdb_caps:02x}" if rep.edid.amd_vsdb_caps is not None else ""
+            note = (
+                "DP-to-HDMI PCON detected: VRR depends on kernel PCON/HDMI-VRR support and adapter firmware."
+                if is_pcon
+                else "Note: amdgpu ignores this block on native DisplayPort."
+            )
             findings.append(
                 (
                     "info",
                     f"AMD FreeSync VSDB present ({rep.edid.amd_vsdb_min_hz}-"
-                    f"{rep.edid.amd_vsdb_max_hz} Hz, caps=0x{rep.edid.amd_vsdb_caps:02x}). "
-                    "Note: amdgpu ignores this block on native DisplayPort.",
+                    f"{rep.edid.amd_vsdb_max_hz} Hz{caps_str}). {note}",
+                )
+            )
+        if rep.edid.has_hdmi_forum_vrr:
+            hmax = f"{rep.edid.hf_vrr_max_hz} Hz" if rep.edid.hf_vrr_max_hz is not None else "mode max"
+            findings.append(
+                (
+                    "ok" if is_pcon or not rep.short_name.startswith("DP-") else "info",
+                    f"HDMI Forum VRR (HF-VSDB) present ({rep.edid.hf_vrr_min_hz}-{hmax}).",
                 )
             )
         if rep.edid.has_displayid_vrr_block:
@@ -715,7 +843,9 @@ def _build_findings(rep: ConnectorReport) -> list[tuple[str, str]]:
     return findings
 
 
-def build_overview_items(rep: ConnectorReport) -> list[OverviewItem]:
+def build_overview_items(
+    rep: ConnectorReport, sys_info: Optional[SystemInfo] = None
+) -> list[OverviewItem]:
     """Build two-section overview items (automatic read-only vs. Deep Probe) with plain-English help."""
     items: list[OverviewItem] = []
 
@@ -859,27 +989,52 @@ def build_overview_items(rep: ConnectorReport) -> list[OverviewItem]:
                 )
             )
 
+        is_pcon = rep.subconnector == "HDMI" and is_dp
         ext_parts: list[str] = []
         if rep.edid.has_amd_vsdb:
             caps_str = f", caps=0x{rep.edid.amd_vsdb_caps:02x}" if rep.edid.amd_vsdb_caps is not None else ""
             ext_parts.append(
                 f"AMD VSDB ({rep.edid.amd_vsdb_min_hz}–{rep.edid.amd_vsdb_max_hz} Hz{caps_str})"
             )
+        if rep.edid.has_hdmi_forum_vrr:
+            hmax = f"{rep.edid.hf_vrr_max_hz} Hz" if rep.edid.hf_vrr_max_hz is not None else "mode max"
+            ext_parts.append(f"HF-VSDB ({rep.edid.hf_vrr_min_hz}–{hmax})")
         if rep.edid.has_displayid_vrr_block:
             ext_parts.append("DisplayID VRR (0x25)")
         if ext_parts:
             ev_sum = " | ".join(ext_parts)
-            ev_means = (
-                "AMD FreeSync VSDB is used over HDMI, but amdgpu ignores it on native DisplayPort "
-                "(relying on EDID 0xFD + DPCD 0x00007 instead)."
-                if rep.edid.has_amd_vsdb and not rep.edid.has_displayid_vrr_block
-                else "Your EDID includes extra VRR metadata blocks. On native DisplayPort, amdgpu mainly checks EDID 0xFD and DPCD 0x00007."
-            )
-            ev_level = "ok" if rep.edid.has_displayid_vrr_block else "info"
+            if is_pcon:
+                ev_means = (
+                    "DP-to-HDMI adapter (PCON) detected: VRR depends on kernel PCON/HDMI-VRR support "
+                    "(e.g. CH7218/RTD2173 patches), adapter firmware, and TV Game Optimizer / FreeSync settings — "
+                    "not just EDID range->flags. Updating to the newest kernel often helps."
+                )
+                ev_level = "info"
+            elif rep.edid.has_displayid_vrr_block:
+                ev_means = (
+                    "Your EDID includes DisplayID Adaptive-Sync (tag 0x25). On native DisplayPort, "
+                    "amdgpu mainly checks EDID 0xFD and DPCD 0x00007."
+                )
+                ev_level = "ok"
+            elif rep.edid.has_hdmi_forum_vrr and not is_dp:
+                ev_means = "Your display advertises HDMI Forum VRR (HF-VSDB) for HDMI 2.1 Variable Refresh Rate."
+                ev_level = "ok"
+            elif rep.edid.has_hdmi_forum_vrr:
+                ev_means = (
+                    "Your display advertises HDMI Forum VRR (HF-VSDB). On native DisplayPort, "
+                    "amdgpu relies on EDID 0xFD and DPCD 0x00007 instead."
+                )
+                ev_level = "info"
+            else:
+                ev_means = (
+                    "AMD FreeSync VSDB is used over HDMI, but amdgpu ignores it on native DisplayPort "
+                    "(relying on EDID 0xFD + DPCD 0x00007 instead)."
+                )
+                ev_level = "info"
         else:
             ev_level = "info"
             ev_sum = "None advertised"
-            ev_means = "No extra AMD VSDB or DisplayID VRR (0x25) extension block was found. That's normal for many native DisplayPort monitors."
+            ev_means = "No extra AMD VSDB, HDMI Forum VRR (HF-VSDB), or DisplayID VRR (0x25) block was found. That's normal for many native DisplayPort monitors."
         items.append(
             OverviewItem(
                 key="edid_ext_vrr",
@@ -887,7 +1042,7 @@ def build_overview_items(rep: ConnectorReport) -> list[OverviewItem]:
                 level=ev_level,
                 label="Extra VRR Metadata Blocks",
                 summary=ev_sum,
-                what_it_is="Checks EDID extension blocks for AMD FreeSync VSDB (CTA-861) and DisplayID Adaptive-Sync (tag 0x25).",
+                what_it_is="Checks EDID extension blocks for AMD FreeSync VSDB, HDMI Forum VRR (HF-VSDB), and DisplayID Adaptive-Sync (tag 0x25).",
                 what_it_means=ev_means,
             )
         )
@@ -956,6 +1111,32 @@ def build_overview_items(rep: ConnectorReport) -> list[OverviewItem]:
                 summary=kp_sum,
                 what_it_is="Reads your current KDE Plasma Adaptive Sync setting (Never / Automatic / Always).",
                 what_it_means=kp_means,
+            )
+        )
+
+    if sys_info is not None and sys_info.gnome_vrr_enabled is not None:
+        if sys_info.gnome_vrr_enabled:
+            gp_level, gp_sum = "ok", "Enabled (variable-refresh-rate)"
+            gp_means = (
+                "GNOME Mutter's experimental variable-refresh-rate feature is enabled, "
+                "so the VRR toggle will appear in Settings → Displays once vrr_capable=1."
+            )
+        else:
+            gp_level, gp_sum = "warn", "Disabled (GNOME hides VRR toggle)"
+            gp_means = (
+                "Even once the kernel reports vrr_capable=1, GNOME hides Variable Refresh Rate until "
+                "you enable its experimental feature. To turn it on manually, run:\n"
+                "gsettings set org.gnome.mutter experimental-features \"['variable-refresh-rate']\""
+            )
+        items.append(
+            OverviewItem(
+                key="gnome_vrr",
+                section="basic",
+                level=gp_level,
+                label="GNOME VRR Experimental Feature",
+                summary=gp_sum,
+                what_it_is="Checks org.gnome.mutter experimental-features for 'variable-refresh-rate' (read-only).",
+                what_it_means=gp_means,
             )
         )
 
@@ -1123,6 +1304,49 @@ def build_overview_items(rep: ConnectorReport) -> list[OverviewItem]:
             )
         )
 
+    if rep.kernel_vrr_log is None:
+        items.append(
+            OverviewItem(
+                key="probe_kernel_log",
+                section="probe",
+                level="pending",
+                label="Kernel VRR Decision Log",
+                summary="Optional — click Capture Log",
+                what_it_is=(
+                    "Optionally captures sanitized amdgpu_dm_update_freesync_caps fields by temporarily enabling "
+                    "drm.debug=0x14 during a single hotplug (screen blinks once; drm.debug is always restored)."
+                ),
+                what_it_means=(
+                    "Useful when vrr_range is 0-0 Hz on an EDID 1.3 monitor or DP-to-HDMI adapter (PCON) to see "
+                    "whether the kernel rejected the EDID range, HDMI VSDB/HF-VSDB, or PCON path. "
+                    "Only numeric flags are kept — no raw dmesg lines."
+                ),
+            )
+        )
+    else:
+        ksum = _format_kernel_vrr_log(rep.kernel_vrr_log)
+        kvc = rep.kernel_vrr_log.get("vrr_capable")
+        klevel = "ok" if kvc == 1 else ("error" if kvc == 0 else "info")
+        cached_k = " Cached from prior run — re-capture after OSD/cable changes." if rep.probe_cached else ""
+        items.append(
+            OverviewItem(
+                key="probe_kernel_log",
+                section="probe",
+                level=klevel,
+                label="Kernel VRR Decision Log",
+                summary=ksum,
+                what_it_is=(
+                    "Shows strictly parsed numeric/flag fields from amdgpu_dm_update_freesync_caps "
+                    "(no raw dmesg text, timestamps, PCI slots, or hostnames)."
+                ),
+                what_it_means=(
+                    "These are the exact inputs and final result the amdgpu driver saw when deciding vrr_capable. "
+                    "Include them in a report when troubleshooting PCON adapters or non-standard EDIDs."
+                    f"{cached_k}"
+                ),
+            )
+        )
+
     return items
 
 
@@ -1230,28 +1454,53 @@ def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> 
     rep.findings = _build_findings(rep)
 
 
+def apply_kernel_vrr_log(rep: ConnectorReport, log_data: dict[str, Any]) -> None:
+    """Attach strictly allowlisted numeric/flag fields from amdgpu VRR kernel logs."""
+    allowed_ints = (
+        "signal",
+        "hdmi_vrr",
+        "mrange_min",
+        "mrange_max",
+        "hdmi_vrr_sup",
+        "hdmi_vrr_min",
+        "hdmi_vrr_max",
+        "vrr_capable",
+        "min_vfreq",
+        "max_vfreq",
+    )
+    cleaned: dict[str, Any] = {"saw_caps_line": bool(log_data.get("saw_caps_line"))}
+    for key in allowed_ints:
+        val = log_data.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 100000:
+            cleaned[key] = val
+    rep.kernel_vrr_log = cleaned
+
+
 def carry_forward_probe(old: ConnectorReport, new: ConnectorReport) -> bool:
-    """Preserve prior Deep Probe results across a read-only Rescan if the display matches.
+    """Preserve prior Deep Probe / kernel VRR log results across a read-only Rescan if the display matches.
 
     Matches on both connector name and EDID SHA-256 so monitor swaps or EDID overrides
     never inherit stale debugfs/DPCD readings.
     """
     if (
-        not old.probe_executed
+        (not old.probe_executed and old.kernel_vrr_log is None)
         or old.connector != new.connector
         or old.edid is None
         or new.edid is None
         or old.edid.sha256 != new.edid.sha256
     ):
         return False
-    new.probe_executed = True
+    if old.probe_executed:
+        new.probe_executed = True
+        new.vrr_range_min = old.vrr_range_min
+        new.vrr_range_max = old.vrr_range_max
+        new.dpcd_rev = old.dpcd_rev
+        new.dpcd_max_downspread = old.dpcd_max_downspread
+        new.dpcd_ignore_msa = old.dpcd_ignore_msa
+        new.dpcd_ext_ignore_msa = old.dpcd_ext_ignore_msa
+    if old.kernel_vrr_log is not None:
+        new.kernel_vrr_log = dict(old.kernel_vrr_log)
     new.probe_cached = True
-    new.vrr_range_min = old.vrr_range_min
-    new.vrr_range_max = old.vrr_range_max
-    new.dpcd_rev = old.dpcd_rev
-    new.dpcd_max_downspread = old.dpcd_max_downspread
-    new.dpcd_ignore_msa = old.dpcd_ignore_msa
-    new.dpcd_ext_ignore_msa = old.dpcd_ext_ignore_msa
     new.findings = _build_findings(new)
     return True
 
@@ -1280,6 +1529,10 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
             f"- **`drm.edid_firmware` cmdline active:** `{'yes' if sys_info.edid_firmware_override_active else 'no'}`",
         ]
     )
+    if sys_info.gnome_vrr_enabled is not None:
+        lines.append(
+            f"- **GNOME VRR experimental feature:** `{'enabled' if sys_info.gnome_vrr_enabled else 'disabled'}`"
+        )
     for issue in sys_info.cmdline_issues:
         lines.append(f"- **Cmdline note:** {_md_safe(issue)}")
 
@@ -1319,6 +1572,8 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
                 )
         if rep.kde_vrr_policy:
             lines.append(f"- **KDE `vrrPolicy`:** `{_md_safe(rep.kde_vrr_policy)}`")
+        if rep.kernel_vrr_log is not None:
+            lines.append(f"- **Kernel VRR log:** `{_md_safe(_format_kernel_vrr_log(rep.kernel_vrr_log))}`")
         if rep.edid:
             e = rep.edid
             exts = ", ".join(_md_safe(x) for x in e.extension_blocks) if e.extension_blocks else "none"
@@ -1336,8 +1591,14 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
                     f"`{rd.min_hfreq_khz}-{rd.max_hfreq_khz} kHz H`, "
                     f"`max_pclk={rd.max_pclk_mhz} MHz`, `flags={fname}`"
                 )
+            hf_str = (
+                f"{e.hf_vrr_min_hz}-{e.hf_vrr_max_hz or 'max'} Hz"
+                if e.has_hdmi_forum_vrr
+                else "False"
+            )
             lines.append(
-                f"- **AMD VSDB:** `{e.has_amd_vsdb}` | **DisplayID VRR (0x25):** `{e.has_displayid_vrr_block}`"
+                f"- **AMD VSDB:** `{e.has_amd_vsdb}` | **HDMI Forum VRR (HF-VSDB):** `{hf_str}` | "
+                f"**DisplayID VRR (0x25):** `{e.has_displayid_vrr_block}`"
             )
             lines.append(f"- **Auto-patchable (`range->flags`):** `{e.patchable_range_flag}`")
 
