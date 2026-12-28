@@ -277,7 +277,11 @@ def parse_freesync_dmesg(raw_text: str) -> dict[str, Any]:
             res["hdmi_vrr_sup"] = min(int(m.group(1)), 100000)
             res["hdmi_vrr_min"] = min(int(m.group(2)), 100000)
             res["hdmi_vrr_max"] = min(int(m.group(3)), 100000)
-        m = re.search(r"\bvrr_capable=(\d{1,6})\s+min_vfreq=(\d{1,6})\s+max_vfreq=(\d{1,6})", line, re.ASCII)
+        m = re.search(
+            r"\b(?:vrr|freesync)_capable=(\d{1,6})\s+min_vfreq=(\d{1,6})\s+max_vfreq=(\d{1,6})",
+            line,
+            re.ASCII,
+        )
         if m:
             res["vrr_capable"] = min(int(m.group(1)), 100000)
             res["min_vfreq"] = min(int(m.group(2)), 100000)
@@ -303,9 +307,13 @@ def _format_kernel_vrr_log(log_data: dict[str, Any]) -> str:
         parts.append(f"caps: vrr_capable={int(log_data['vrr_capable'])} {cmin}-{cmax} Hz")
     if parts:
         return ", ".join(parts)
+    if log_data.get("restore_failed"):
+        return "WARNING: failed to restore drm.debug — reset /sys/module/drm/parameters/debug manually"
+    if log_data.get("replug_detected") is False:
+        return "No cable unplug/replug detected within 30s (drm.debug restored)"
     if log_data.get("saw_caps_line"):
         return "Caps function ran (no structured fields logged by this kernel)"
-    return "No existing VRR decision lines in dmesg (drm.debug is off by default)"
+    return "No existing VRR decision lines in dmesg (try Live Capture or drm.debug)"
 
 
 def _has_displayid_vrr(edid: bytes) -> bool:
@@ -1311,13 +1319,14 @@ def build_overview_items(
                 section="probe",
                 level="pending",
                 label="Kernel VRR Decision Log",
-                summary="Optional — click Scan Log (read-only)",
+                summary="Optional — click Scan Log above",
                 what_it_is=(
-                    "Passively reads any already-logged amdgpu_dm_update_freesync_caps fields from dmesg. "
-                    "Never changes drm.debug and never triggers a hotplug (zero screen blink/blackout risk)."
+                    "Reads amdgpu_dm_update_freesync_caps fields from dmesg. Supports instant passive scanning "
+                    "or Live Capture (guides you to physically unplug/replug your cable while drm.debug=0x06 is "
+                    "temporarily active — never uses software trigger_hotplug)."
                 ),
                 what_it_means=(
-                    "Most kernels leave drm.debug off by default, so this row may report no decision lines yet. "
+                    "Useful when vrr_range is 0-0 Hz on an EDID 1.3 monitor or DP-to-HDMI adapter (PCON). "
                     "Only numeric flags are kept — no raw dmesg lines, hostnames, or PCI slots."
                 ),
             )
@@ -1468,6 +1477,10 @@ def apply_kernel_vrr_log(rep: ConnectorReport, log_data: dict[str, Any]) -> None
         "max_vfreq",
     )
     cleaned: dict[str, Any] = {"saw_caps_line": bool(log_data.get("saw_caps_line"))}
+    if "replug_detected" in log_data:
+        cleaned["replug_detected"] = bool(log_data.get("replug_detected"))
+    if log_data.get("restore_failed"):
+        cleaned["restore_failed"] = True
     for key in allowed_ints:
         val = log_data.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 100000:

@@ -302,10 +302,12 @@ _INFO_TEXTS = {
         "• No email address required and no personal data is included in the report.",
     ),
     "klog": (
-        "Scan Kernel VRR Log (Read-Only)",
-        "Passively scans existing dmesg lines for amdgpu_dm_update_freesync_caps fields.\n\n"
-        "• Strictly read-only — never changes drm.debug and never triggers hotplug.\n"
-        "• Your screen will NOT blink or go black.\n"
+        "Scan Kernel VRR Log",
+        "Reads amdgpu_dm_update_freesync_caps fields from dmesg in two modes:\n"
+        "• Scan Existing Logs: instant passive read-only scan (never touches drm.debug).\n"
+        "• Live Capture (Replug): temporarily enables drm.debug bits 0x06 and waits up to 30s for you "
+        "to physically unplug & replug your monitor cable — then restores drm.debug immediately.\n\n"
+        "• Never uses software trigger_hotplug (avoids stuck/dark DisplayPort links).\n"
         "• Privacy: keeps only numeric/flag fields (no raw dmesg lines, hostnames, or PCI slots).\n"
         "• Needs password: Yes",
     ),
@@ -740,7 +742,6 @@ class VrrDoctorWindow(QMainWindow):
         self.connectors: list[ConnectorReport] = []
         # Keyed by connector name (e.g. "card1-DP-1") to prevent cross-monitor mix-ups
         self.bundles: dict[str, tuple[Path, Path]] = {}
-        self.btn_klog: Optional[QPushButton] = None
         self._running_threads: set[QThread] = set()
         self._closing = False
         self._busy = False
@@ -804,10 +805,15 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_refresh.clicked.connect(lambda: self.refresh())
         toolbar.addWidget(_with_info(self.btn_refresh, self, "rescan"))
 
-        self.btn_probe = QPushButton("Deep Probe DPCD / debugfs")
+        self.btn_probe = QPushButton("Deep Probe (DPCD)")
         self.btn_probe.setObjectName("SecondaryBtn")
         self.btn_probe.clicked.connect(self.deep_probe)
         toolbar.addWidget(_with_info(self.btn_probe, self, "probe"))
+
+        self.btn_klog = QPushButton("Scan Log")
+        self.btn_klog.setObjectName("SecondaryBtn")
+        self.btn_klog.clicked.connect(self.capture_vrr_log)
+        toolbar.addWidget(_with_info(self.btn_klog, self, "klog"))
 
         self.btn_update = QPushButton("Check for Updates")
         self.btn_update.setObjectName("SecondaryBtn")
@@ -1013,8 +1019,7 @@ class VrrDoctorWindow(QMainWindow):
             self.btn_help_reddit.setEnabled(False)
             self.btn_rep_github.setEnabled(False)
             self.btn_rep_reddit.setEnabled(False)
-            if self.btn_klog is not None:
-                self.btn_klog.setEnabled(False)
+            self.btn_klog.setEnabled(False)
             return
 
         rep = self._current_connector()
@@ -1028,8 +1033,7 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_help_reddit.setEnabled(has_rep)
         self.btn_rep_github.setEnabled(has_rep)
         self.btn_rep_reddit.setEnabled(has_rep)
-        if self.btn_klog is not None:
-            self.btn_klog.setEnabled(has_rep)
+        self.btn_klog.setEnabled(has_rep)
         if not has_rep or rep is None:
             self.btn_test.setEnabled(False)
             self.btn_revert.setEnabled(False)
@@ -1205,7 +1209,6 @@ class VrrDoctorWindow(QMainWindow):
         self._start_task("Scanning Displays", "Inspecting system & kernel info…", _do_scan, _on_ok, _on_err)
 
     def _render_selected(self) -> None:
-        self.btn_klog = None
         self._clear_layout(self.stats_row)
         self._clear_layout(self.findings_lay)
 
@@ -1303,19 +1306,11 @@ class VrrDoctorWindow(QMainWindow):
             probe_pill, probe_color = "Cached · re-run after OSD changes", "#38bdf8"
         else:
             probe_pill, probe_color = "Updated", "#22c55e"
-        klog_btn = QPushButton("Scan Log")
-        klog_btn.setObjectName("SecondaryBtn")
-        klog_btn.setStyleSheet("padding: 2px 9px; font-size: 11px;")
-        klog_btn.setEnabled(not self._busy)
-        klog_btn.clicked.connect(self.capture_vrr_log)
-        self.btn_klog = klog_btn
-        klog_wrap = _with_info(klog_btn, self, "klog")
         self.findings_lay.addWidget(
             _make_section_header(
                 "Deep Probe Checks · Root Read-Only",
                 pill_text=probe_pill,
                 pill_color=probe_color,
-                action_widget=klog_wrap,
             )
         )
         for item in probe_items:
@@ -1567,10 +1562,65 @@ class VrrDoctorWindow(QMainWindow):
         if not rep or self._busy:
             return
 
+        dlg = StyledDialog(
+            self,
+            window_title="Scan Kernel VRR Log",
+            heading="Choose How to Capture Kernel VRR Logs",
+            message=(
+                "• Scan Existing Logs: instant passive read-only dmesg scan (never touches drm.debug).\n\n"
+                "• Live Capture (Replug): temporarily enables drm.debug bits 0x06 and waits up to 30s for you "
+                "to physically unplug and reconnect your monitor cable — then restores drm.debug "
+                "immediately. Uses a real cable replug instead of software trigger_hotplug to avoid "
+                "dark/stuck DisplayPort links.\n\n"
+                "Only numeric/flag fields are kept (zero raw dmesg lines)."
+            ),
+            kind="info",
+            accept_text="Live Capture (Replug)",
+            middle_text="Scan Existing Logs",
+            cancel_text="Cancel",
+            default_accept=False,
+            min_width=520,
+        )
+        rc = dlg.exec()
+        if rc == 2:
+            wait_for_replug = False
+            title = "Scanning Existing VRR Logs"
+            initial = "Waiting for administrator authorization…"
+        elif rc == QDialog.DialogCode.Accepted:
+            wait_for_replug = True
+            title = "Live Kernel VRR Capture"
+            initial = "Waiting for administrator authorization…"
+        else:
+            return
+
         def _on_ok(log_data: dict[str, Any]) -> None:
+            if log_data.get("restore_failed"):
+                apply_kernel_vrr_log(rep, log_data)
+                self._render_selected()
+                _show_styled_message(
+                    self,
+                    title="drm.debug Restore Warning",
+                    heading="Check drm.debug Setting",
+                    message=(
+                        "Could not automatically restore /sys/module/drm/parameters/debug after "
+                        "live capture. You can reset it safely with:\n\n"
+                        "echo 0 | sudo tee /sys/module/drm/parameters/debug"
+                    ),
+                    kind="warning",
+                )
+                self.statusBar().showMessage("WARNING: failed to restore drm.debug — see notice.")
+                return
+            if log_data.get("replug_detected") is False and rep.kernel_vrr_log is not None and rep.kernel_vrr_log.get("saw_caps_line"):
+                self.statusBar().showMessage("No cable replug detected within 30s — kept previous log; drm.debug restored.")
+                return
             apply_kernel_vrr_log(rep, log_data)
             self._render_selected()
-            self.statusBar().showMessage("Scanned existing kernel VRR logs (read-only, no hotplug).")
+            if log_data.get("replug_detected") is False:
+                self.statusBar().showMessage("No cable replug detected within 30s — drm.debug restored.")
+            elif wait_for_replug:
+                self.statusBar().showMessage("Live kernel VRR capture complete — drm.debug restored.")
+            else:
+                self.statusBar().showMessage("Scanned existing kernel VRR logs (read-only).")
 
         def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):
@@ -1585,9 +1635,14 @@ class VrrDoctorWindow(QMainWindow):
             )
 
         self._start_task(
-            "Scanning Kernel VRR Log",
-            "Waiting for administrator authorization…",
-            lambda cb: capture_kernel_vrr_log(rep, use_pkexec=True, progress_cb=cb),
+            title,
+            initial,
+            lambda cb: capture_kernel_vrr_log(
+                rep,
+                use_pkexec=True,
+                wait_for_replug=wait_for_replug,
+                progress_cb=cb,
+            ),
             _on_ok,
             _on_err,
         )

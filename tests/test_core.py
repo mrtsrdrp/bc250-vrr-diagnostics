@@ -592,6 +592,14 @@ class TestVrrDoctorCore(unittest.TestCase):
         self.assertNotIn("0000:01:00.0", str(parsed))
         self.assertNotIn("SECRET_HOSTNAME", str(parsed))
 
+        # Also accepts freesync_capable= format used on some kernel builds
+        parsed_fs = parse_freesync_dmesg(
+            "[ 1.0] [drm:amdgpu_dm_update_freesync_caps] VRR: caps result: freesync_capable=1 min_vfreq=48 max_vfreq=165\n"
+        )
+        self.assertEqual(parsed_fs["vrr_capable"], 1)
+        self.assertEqual(parsed_fs["min_vfreq"], 48)
+        self.assertEqual(parsed_fs["max_vfreq"], 165)
+
         edid = analyze_edid(_make_synthetic_edid(range_flags=0x01))
         sys_info = SystemInfo("Bazzite", "7.3", True, True, False, "wayland", "GNOME", [], False, [])
         rep = ConnectorReport(
