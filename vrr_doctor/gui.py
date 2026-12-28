@@ -285,14 +285,17 @@ _INFO_TEXTS = {
     "copy": (
         "Copy Report",
         "Copies the sanitized markdown report to your clipboard so you can paste it into a "
-        "GitHub issue or forum post.\n\n"
+        "GitHub issue or forum post (for troubleshooting or confirming a working setup).\n\n"
+        "If Deep Probe has not been run yet, you will be asked if you want to run it first so "
+        "debugfs vrr_range (and DPCD data on DisplayPort) are included.\n\n"
         "Excluded: serial numbers, usernames, hostnames, home paths, display UUIDs, PCI slots, "
         "raw cmdline values, and raw EDID bytes.",
     ),
     "feedback": (
-        "Share Report for Investigation",
+        "Share Report",
         "Copies the sanitized markdown report to your clipboard and opens the GitHub Issue form "
-        "or the Reddit thread in your default browser.\n\n"
+        "or the Reddit thread in your default browser — useful both for troubleshooting issues and "
+        "confirming working monitor setups.\n\n"
         "• Sends nothing automatically — you review the text before pasting/posting.\n"
         "• No email address required and no personal data is included in the report.",
     ),
@@ -944,8 +947,9 @@ class VrrDoctorWindow(QMainWindow):
         fb_row = QHBoxLayout()
         fb_row.setContentsMargins(2, 0, 2, 0)
         fb_row.setSpacing(10)
-        fb_lbl = QLabel("Still no VRR? Share your sanitized report for investigation:")
+        fb_lbl = QLabel("Share your sanitized report (troubleshooting or confirming a working setup):")
         fb_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        fb_lbl.setWordWrap(True)
         fb_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
         fb_row.addWidget(fb_lbl, 1)
         self.btn_rep_github = QPushButton("Copy && Report on GitHub")
@@ -1292,43 +1296,58 @@ class VrrDoctorWindow(QMainWindow):
         self.report_box.setPlainText(build_sanitized_report(self.sys_info, [rep]))
 
     def _confirm_without_deep_probe(self, anyway_label: str) -> bool:
-        """Warn when copying/sharing a report for an unresolved display without Deep Probe data.
+        """Warn when copying/sharing any report without Deep Probe data.
 
         Returns True to proceed copying/sharing now, False if cancelled or Deep Probe was started.
         """
         rep = self._current_connector()
-        if rep is None or rep.probe_executed or rep.vrr_capable == 1:
+        if rep is None or rep.probe_executed:
             return True
 
-        if rep.short_name.startswith("DP-"):
-            msg = (
-                "Deep Probe has not been run yet for this display, so this report is missing:\n\n"
-                "• Kernel debugfs vrr_range (whether the kernel accepted your monitor's Hz range or "
-                "rejected it as 0–0 Hz)\n"
+        is_dp = rep.short_name.startswith("DP-")
+        if is_dp:
+            missing_block = (
+                "• Kernel debugfs vrr_range (the exact Hz range the kernel accepted or rejected as 0–0 Hz)\n"
                 "• DisplayPort DPCD 0x00007 & 0x02207 (whether your monitor advertises "
                 "IGNORE_MSA_TIMING_PARAM=True over the cable, or has FreeSync/Adaptive-Sync disabled "
-                "in the monitor OSD)\n\n"
-                "Without those values, support is limited — we cannot tell whether the blocker is your "
-                "EDID, a monitor OSD setting, or a driver/firmware quirk, so troubleshooting usually takes "
-                "an extra round trip.\n\n"
-                "Deep Probe is read-only and makes no changes (asks for your password once)."
+                "in the monitor OSD)"
             )
         else:
-            msg = (
-                "Deep Probe has not been run yet for this display, so this report is missing:\n\n"
-                "• Kernel debugfs vrr_range (whether the kernel accepted your monitor's Hz range or "
-                "rejected it as 0–0 Hz)\n\n"
-                "Without this value, support is limited — we cannot confirm whether the kernel accepted "
-                "or rejected your display's VRR range. (DisplayPort DPCD checks apply only to DP outputs.)\n\n"
-                "Deep Probe is read-only and makes no changes (asks for your password once)."
+            missing_block = (
+                "• Kernel debugfs vrr_range (the exact Hz range the kernel accepted or rejected as 0–0 Hz)\n\n"
+                "(DisplayPort DPCD checks apply only to DP outputs.)"
             )
+
+        subj = "these values are" if is_dp else "this value is"
+        ref = "those values" if is_dp else "this value"
+        if rep.vrr_capable == 1:
+            impact = (
+                f"Even though VRR is currently reported as capable (1), {subj} needed to fully "
+                "confirm a working setup and diagnose intermittent issues (flickering, blanking, or "
+                "refresh-range mismatches)."
+            )
+            kind = "info"
+        else:
+            impact = (
+                f"Without {ref}, support is limited — we cannot fully confirm whether the blocker is your "
+                "EDID, a monitor OSD setting, or a driver/firmware quirk, so troubleshooting usually takes "
+                "an extra round trip."
+            )
+            kind = "warning"
+
+        msg = (
+            "Deep Probe has not been run yet for this display, so this report is missing:\n\n"
+            f"{missing_block}\n\n"
+            f"{impact}\n\n"
+            "Deep Probe is read-only and makes no changes (asks for your password once)."
+        )
 
         dlg = StyledDialog(
             self,
             window_title="Deep Probe Recommended",
             heading="Deep Probe Has Not Been Run",
             message=msg,
-            kind="warning",
+            kind=kind,
             accept_text="Run Deep Probe First",
             middle_text=anyway_label,
             cancel_text="Cancel",
