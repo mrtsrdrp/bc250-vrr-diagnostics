@@ -302,11 +302,10 @@ _INFO_TEXTS = {
         "• No email address required and no personal data is included in the report.",
     ),
     "klog": (
-        "Capture Kernel VRR Log",
-        "Temporarily sets drm.debug=0x14 during a single display hotplug to capture why amdgpu "
-        "accepted or rejected VRR (useful for EDID 1.3 or DP-to-HDMI PCON adapters).\n\n"
-        "• Your screen will blink once.\n"
-        "• Safe: restores the original drm.debug value immediately afterward (try...finally).\n"
+        "Scan Kernel VRR Log (Read-Only)",
+        "Passively scans existing dmesg lines for amdgpu_dm_update_freesync_caps fields.\n\n"
+        "• Strictly read-only — never changes drm.debug and never triggers hotplug.\n"
+        "• Your screen will NOT blink or go black.\n"
         "• Privacy: keeps only numeric/flag fields (no raw dmesg lines, hostnames, or PCI slots).\n"
         "• Needs password: Yes",
     ),
@@ -1304,7 +1303,7 @@ class VrrDoctorWindow(QMainWindow):
             probe_pill, probe_color = "Cached · re-run after OSD changes", "#38bdf8"
         else:
             probe_pill, probe_color = "Updated", "#22c55e"
-        klog_btn = QPushButton("Capture Log")
+        klog_btn = QPushButton("Scan Log")
         klog_btn.setObjectName("SecondaryBtn")
         klog_btn.setStyleSheet("padding: 2px 9px; font-size: 11px;")
         klog_btn.setEnabled(not self._busy)
@@ -1567,43 +1566,26 @@ class VrrDoctorWindow(QMainWindow):
         rep = self._current_connector()
         if not rep or self._busy:
             return
-        if not _ask_styled_confirm(
-            self,
-            title="Capture Kernel VRR Log",
-            heading=f"Capture amdgpu VRR Decision on {rep.short_name}?",
-            message=(
-                "Temporarily sets drm.debug=0x14 during one display hotplug so amdgpu logs why it "
-                "accepted or rejected VRR.\n\n"
-                "• Your screen will blink once.\n"
-                "• The original drm.debug value is restored immediately afterward.\n"
-                "• Only numeric/flag fields are kept (no raw dmesg lines, hostnames, or PCI slots)."
-            ),
-            kind="question",
-            accept_text="Capture Log",
-            cancel_text="Cancel",
-            min_width=490,
-        ):
-            return
 
         def _on_ok(log_data: dict[str, Any]) -> None:
             apply_kernel_vrr_log(rep, log_data)
             self._render_selected()
-            self.statusBar().showMessage("Captured sanitized kernel VRR decision fields.")
+            self.statusBar().showMessage("Scanned existing kernel VRR logs (read-only, no hotplug).")
 
         def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):
-                self.statusBar().showMessage("Kernel log capture cancelled — nothing changed.")
+                self.statusBar().showMessage("Kernel log scan cancelled — nothing changed.")
                 return
             _show_styled_message(
                 self,
-                title="Kernel Log Capture Failed",
-                heading="Could Not Capture Log",
+                title="Kernel Log Scan Failed",
+                heading="Could Not Scan Log",
                 message=_format_exc(exc),
                 kind="warning",
             )
 
         self._start_task(
-            "Capturing Kernel VRR Log",
+            "Scanning Kernel VRR Log",
             "Waiting for administrator authorization…",
             lambda cb: capture_kernel_vrr_log(rep, use_pkexec=True, progress_cb=cb),
             _on_ok,

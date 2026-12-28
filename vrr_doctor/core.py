@@ -305,7 +305,7 @@ def _format_kernel_vrr_log(log_data: dict[str, Any]) -> str:
         return ", ".join(parts)
     if log_data.get("saw_caps_line"):
         return "Caps function ran (no structured fields logged by this kernel)"
-    return "No amdgpu VRR decision lines logged by this kernel"
+    return "No existing VRR decision lines in dmesg (drm.debug is off by default)"
 
 
 def _has_displayid_vrr(edid: bytes) -> bool:
@@ -1311,15 +1311,14 @@ def build_overview_items(
                 section="probe",
                 level="pending",
                 label="Kernel VRR Decision Log",
-                summary="Optional — click Capture Log",
+                summary="Optional — click Scan Log (read-only)",
                 what_it_is=(
-                    "Optionally captures sanitized amdgpu_dm_update_freesync_caps fields by temporarily enabling "
-                    "drm.debug=0x14 during a single hotplug (screen blinks once; drm.debug is always restored)."
+                    "Passively reads any already-logged amdgpu_dm_update_freesync_caps fields from dmesg. "
+                    "Never changes drm.debug and never triggers a hotplug (zero screen blink/blackout risk)."
                 ),
                 what_it_means=(
-                    "Useful when vrr_range is 0-0 Hz on an EDID 1.3 monitor or DP-to-HDMI adapter (PCON) to see "
-                    "whether the kernel rejected the EDID range, HDMI VSDB/HF-VSDB, or PCON path. "
-                    "Only numeric flags are kept — no raw dmesg lines."
+                    "Most kernels leave drm.debug off by default, so this row may report no decision lines yet. "
+                    "Only numeric flags are kept — no raw dmesg lines, hostnames, or PCI slots."
                 ),
             )
         )
@@ -1327,7 +1326,7 @@ def build_overview_items(
         ksum = _format_kernel_vrr_log(rep.kernel_vrr_log)
         kvc = rep.kernel_vrr_log.get("vrr_capable")
         klevel = "ok" if kvc == 1 else ("error" if kvc == 0 else "info")
-        cached_k = " Cached from prior run — re-capture after OSD/cable changes." if rep.probe_cached else ""
+        cached_k = " Cached from prior run — re-scan after OSD/cable changes." if rep.probe_cached else ""
         items.append(
             OverviewItem(
                 key="probe_kernel_log",
