@@ -20,6 +20,7 @@ from vrr_doctor.core import (
     analyze_edid,
     apply_privileged_probe,
     build_sanitized_report,
+    carry_forward_probe,
     patch_edid_range_flag,
 )
 
@@ -316,6 +317,63 @@ class TestVrrDoctorCore(unittest.TestCase):
         self.assertFalse(any(t.startswith("drm.edid_firmware=") for t in "foo=drm.edid_firmware=bar".split()))
         sys_no = SystemInfo("Example Linux", "7.0", False, False, False, "wayland", "KDE", [], False, [])
         self.assertIn("**`drm.edid_firmware` cmdline active:** `no`", build_sanitized_report(sys_no, []))
+
+    def test_carry_forward_probe_preserves_only_matching_display(self) -> None:
+        edid_a = analyze_edid(_make_synthetic_edid(range_flags=0x01))
+        edid_b = analyze_edid(_make_synthetic_edid(range_flags=0x00))
+        sys_info = SystemInfo("Example Linux", "7.0", False, False, False, "wayland", "KDE", [], False, [])
+
+        def _make_rep(conn: str, edid):
+            return ConnectorReport(
+                card="card1", connector=conn, short_name="DP-1", connector_id=1, driver="amdgpu",
+                enabled="enabled", modes_sample=["3440x1440"], vrr_capable=0, max_bpc=10,
+                colorspace="Default", subconnector="Native", hdr_metadata_active=False,
+                probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+                dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+                kde_vrr_policy="Automatic", edid=edid, edid_path="", dp_aux_path=None, findings=[],
+            )
+
+        old = _make_rep("card1-DP-1", edid_a)
+        new_unprobed = _make_rep("card1-DP-1", edid_a)
+        self.assertFalse(carry_forward_probe(old, new_unprobed))
+
+        apply_privileged_probe(
+            old,
+            {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_rev": 0x12, "dpcd_max_downspread": 0x80, "dpcd_ext_max_downspread": 0x80},
+        )
+        # Same connector + same EDID SHA-256 -> preserves probe values & marks cached
+        new_same = _make_rep("card1-DP-1", edid_a)
+        self.assertTrue(carry_forward_probe(old, new_same))
+        self.assertTrue(new_same.probe_executed)
+        self.assertTrue(new_same.probe_cached)
+        self.assertEqual(new_same.dpcd_max_downspread, 0x80)
+        self.assertEqual(new_same.dpcd_rev, 0x12)
+        self.assertFalse(new_same.dpcd_ext_ignore_msa)
+        self.assertTrue(any("kept from an earlier run" in msg for _, msg in new_same.findings))
+        md_cached = build_sanitized_report(sys_info, [new_same])
+        self.assertIn("cached from prior run", md_cached)
+        self.assertIn("DPCD `0x00007`:** `0x80`", md_cached)
+
+        # Fresh Deep Probe clears probe_cached and any omitted prior fields
+        apply_privileged_probe(new_same, {"dpcd_rev": 0x14, "dpcd_max_downspread": 0xC0})
+        self.assertFalse(new_same.probe_cached)
+        self.assertIsNone(new_same.vrr_range_min)
+        self.assertIsNone(new_same.vrr_range_max)
+        self.assertIsNone(new_same.dpcd_ext_ignore_msa)
+        self.assertFalse(any("kept from an earlier run" in msg for _, msg in new_same.findings))
+        self.assertNotIn("cached from prior run", build_sanitized_report(sys_info, [new_same]))
+
+        # Different EDID (monitor swap or RAM override) -> refuses to carry over stale values
+        new_diff_edid = _make_rep("card1-DP-1", edid_b)
+        self.assertFalse(carry_forward_probe(old, new_diff_edid))
+        self.assertFalse(new_diff_edid.probe_executed)
+
+        # Different connector or missing EDID (on either side) -> refuses
+        self.assertFalse(carry_forward_probe(old, _make_rep("card1-DP-2", edid_a)))
+        self.assertFalse(carry_forward_probe(old, _make_rep("card1-DP-1", None)))
+        old_no_edid = _make_rep("card1-DP-1", None)
+        apply_privileged_probe(old_no_edid, {"dpcd_max_downspread": 0x80})
+        self.assertFalse(carry_forward_probe(old_no_edid, _make_rep("card1-DP-1", edid_a)))
 
     def test_root_edid_validator_rejects_symlinks_and_bad_edid(self) -> None:
         ns: dict = {}

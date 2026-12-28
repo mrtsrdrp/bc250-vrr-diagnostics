@@ -44,6 +44,7 @@ from .core import (
     SystemInfo,
     apply_privileged_probe,
     build_sanitized_report,
+    carry_forward_probe,
     patch_edid_range_flag,
     scan_connectors,
     scan_system,
@@ -662,7 +663,7 @@ class VrrDoctorWindow(QMainWindow):
 
         self.btn_refresh = QPushButton("Rescan")
         self.btn_refresh.setObjectName("SecondaryBtn")
-        self.btn_refresh.clicked.connect(self.refresh)
+        self.btn_refresh.clicked.connect(lambda: self.refresh())
         toolbar.addWidget(_with_info(self.btn_refresh, self, "rescan"))
 
         self.btn_probe = QPushButton("Deep Probe DPCD / debugfs")
@@ -1003,10 +1004,11 @@ class VrrDoctorWindow(QMainWindow):
             return self.connectors[idx]
         return None
 
-    def refresh(self, after_msg: Optional[str] = None) -> None:
+    def refresh(self, after_msg: Optional[str] = None, preserve_probe: bool = True) -> None:
         if self._busy:
             return
         prev_conn = self._current_connector().connector if self._current_connector() else None
+        prev_connectors = {r.connector: r for r in self.connectors} if preserve_probe else {}
 
         def _do_scan(cb: Callable[[str], None]):
             cb("Inspecting system & kernel info…")
@@ -1017,6 +1019,12 @@ class VrrDoctorWindow(QMainWindow):
 
         def _on_ok(payload) -> None:
             sys_info, connectors = payload
+            preserved_count = 0
+            if prev_connectors:
+                for rep in connectors:
+                    old = prev_connectors.get(rep.connector)
+                    if old is not None and carry_forward_probe(old, rep):
+                        preserved_count += 1
             self.sys_info = sys_info
             self.connectors = connectors
             self.conn_combo.blockSignals(True)
@@ -1035,6 +1043,11 @@ class VrrDoctorWindow(QMainWindow):
             self._render_selected()
             if after_msg:
                 self.statusBar().showMessage(after_msg)
+            elif preserved_count:
+                self.statusBar().showMessage(
+                    f"Scanned {len(self.connectors)} display(s); kept prior Deep Probe values "
+                    "(re-run Deep Probe after OSD/cable changes)."
+                )
             else:
                 self.statusBar().showMessage(f"Scanned {len(self.connectors)} connected display(s) read-only.")
 
@@ -1348,7 +1361,8 @@ class VrrDoctorWindow(QMainWindow):
                 after_msg=(
                     f"RAM-only override applied on {rep.short_name}. "
                     "Enable Adaptive Sync in Display Settings and test in a game."
-                )
+                ),
+                preserve_probe=False,
             )
 
         def _on_err(exc: Exception) -> None:
@@ -1372,7 +1386,7 @@ class VrrDoctorWindow(QMainWindow):
 
         def _on_ok(_) -> None:
             self.bundles.pop(rep.connector, None)
-            self.refresh(after_msg=f"Reverted RAM-only override on {rep.short_name}.")
+            self.refresh(after_msg=f"Reverted RAM-only override on {rep.short_name}.", preserve_probe=False)
 
         def _on_err(exc: Exception) -> None:
             if _is_auth_cancelled(exc):

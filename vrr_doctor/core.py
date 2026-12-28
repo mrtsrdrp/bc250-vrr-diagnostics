@@ -137,6 +137,7 @@ class ConnectorReport:
     edid_path: str
     dp_aux_path: Optional[str]
     findings: list[tuple[str, str]]  # (level: ok|warn|error|info, message)
+    probe_cached: bool = False
 
 
 @dataclasses.dataclass
@@ -636,6 +637,15 @@ def _build_findings(rep: ConnectorReport) -> list[tuple[str, str]]:
     else:
         findings.append(("error", "Could not read or parse EDID from sysfs."))
 
+    if rep.probe_cached:
+        findings.append(
+            (
+                "info",
+                "Deep Probe values below are kept from an earlier run. "
+                "Re-run Deep Probe after changing monitor OSD settings or cables.",
+            )
+        )
+
     if rep.dpcd_ignore_msa is True and rep.dpcd_max_downspread is not None:
         findings.append(
             ("ok", f"DPCD 0x00007=0x{rep.dpcd_max_downspread:02x}: IGNORE_MSA_TIMING_PARAM is ON.")
@@ -776,6 +786,13 @@ def _is_byte(val: Any) -> bool:
 def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> None:
     """Attach optional elevated debugfs/DPCD probe results to a ConnectorReport."""
     rep.probe_executed = True
+    rep.probe_cached = False
+    rep.vrr_range_min = None
+    rep.vrr_range_max = None
+    rep.dpcd_rev = None
+    rep.dpcd_max_downspread = None
+    rep.dpcd_ignore_msa = None
+    rep.dpcd_ext_ignore_msa = None
     if "vrr_range_min" in probe_json and "vrr_range_max" in probe_json:
         rep.vrr_range_min = probe_json["vrr_range_min"]
         rep.vrr_range_max = probe_json["vrr_range_max"]
@@ -789,6 +806,32 @@ def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> 
         val = probe_json["dpcd_ext_max_downspread"]
         rep.dpcd_ext_ignore_msa = bool(val & 0x40)
     rep.findings = _build_findings(rep)
+
+
+def carry_forward_probe(old: ConnectorReport, new: ConnectorReport) -> bool:
+    """Preserve prior Deep Probe results across a read-only Rescan if the display matches.
+
+    Matches on both connector name and EDID SHA-256 so monitor swaps or EDID overrides
+    never inherit stale debugfs/DPCD readings.
+    """
+    if (
+        not old.probe_executed
+        or old.connector != new.connector
+        or old.edid is None
+        or new.edid is None
+        or old.edid.sha256 != new.edid.sha256
+    ):
+        return False
+    new.probe_executed = True
+    new.probe_cached = True
+    new.vrr_range_min = old.vrr_range_min
+    new.vrr_range_max = old.vrr_range_max
+    new.dpcd_rev = old.dpcd_rev
+    new.dpcd_max_downspread = old.dpcd_max_downspread
+    new.dpcd_ignore_msa = old.dpcd_ignore_msa
+    new.dpcd_ext_ignore_msa = old.dpcd_ext_ignore_msa
+    new.findings = _build_findings(new)
+    return True
 
 
 def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorReport]) -> str:
@@ -833,6 +876,8 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
         if not rep.probe_executed:
             lines.append("- **Deep probe (debugfs/DPCD):** `not run`")
         else:
+            if rep.probe_cached:
+                lines.append("- **Deep probe status:** `cached from prior run (re-run Deep Probe after OSD/cable changes)`")
             if rep.vrr_range_min is not None and rep.vrr_range_max is not None:
                 lines.append(f"- **Debugfs `vrr_range`:** `{rep.vrr_range_min}-{rep.vrr_range_max} Hz`")
             else:
