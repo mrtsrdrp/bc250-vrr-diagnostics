@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PyQt6.QtCore import QObject, QProcess, QSize, QThread, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtCore import QObject, QProcess, QSize, QThread, QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QFont, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -51,6 +51,15 @@ from .core import (
 from .updater import check_for_updates, perform_user_space_update
 
 APP_DISPLAY_NAME = "BC250 VRR Diagnostics"
+GITHUB_ISSUE_URL = (
+    "https://github.com/mrtsrdrp/bc250-vrr-diagnostics/issues/new"
+    "?template=diagnostic-report.yml"
+)
+REDDIT_THREAD_URL = (
+    "https://www.reddit.com/r/BC250Gaming/comments/1yvkmz9/"
+    "my_fix_for_missing_vrr_on_my_bc250_bazzite/"
+)
+_ALLOWED_FEEDBACK_HOSTS = frozenset({"github.com", "www.reddit.com"})
 
 _LEVEL_STYLE = {
     "ok": ("#22c55e", "OK", "rgba(34, 197, 94, 0.14)"),
@@ -77,6 +86,11 @@ QFrame#HeroCard, QFrame#SectionCard, QFrame#FindingCard, QFrame#StatTile, QFrame
 QFrame#PrivacyBanner {
     border: 1px solid rgba(45, 212, 191, 0.40);
     background-color: rgba(45, 212, 191, 0.10);
+}
+QFrame#HelpBanner {
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 10px;
+    background-color: rgba(245, 158, 11, 0.10);
 }
 QFrame#ProgressBanner {
     border: 1px solid rgba(56, 189, 248, 0.40);
@@ -223,7 +237,25 @@ _INFO_TEXTS = {
         "Excluded: serial numbers, usernames, hostnames, home paths, display UUIDs, PCI slots, "
         "raw cmdline values, and raw EDID bytes.",
     ),
+    "feedback": (
+        "Share Report for Investigation",
+        "Copies the sanitized markdown report to your clipboard and opens the GitHub Issue form "
+        "or the Reddit thread in your default browser.\n\n"
+        "• Sends nothing automatically — you review the text before pasting/posting.\n"
+        "• No email address required and no personal data is included in the report.",
+    ),
 }
+
+
+def _is_allowed_feedback_url(url: str) -> bool:
+    qurl = QUrl(url, QUrl.ParsingMode.StrictMode)
+    return (
+        qurl.isValid()
+        and qurl.scheme() == "https"
+        and qurl.userInfo() == ""
+        and qurl.port(-1) in (-1, 443)
+        and qurl.host() in _ALLOWED_FEEDBACK_HOSTS
+    )
 
 
 def _is_auth_cancelled(exc: Exception) -> bool:
@@ -697,6 +729,41 @@ class VrrDoctorWindow(QMainWindow):
         scroll.setWidget(self.findings_container)
         ov_lay.addWidget(scroll, 1)
 
+        # Couldn't-fix-automatically help banner (shown only when vrr_capable != 1 and not patchable)
+        self.help_banner = QFrame()
+        self.help_banner.setObjectName("HelpBanner")
+        hb_lay = QVBoxLayout(self.help_banner)
+        hb_lay.setContentsMargins(14, 10, 14, 10)
+        hb_lay.setSpacing(8)
+        hb_title = QLabel("Couldn't fix this setup automatically")
+        hb_title.setTextFormat(Qt.TextFormat.PlainText)
+        hb_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self.hb_msg = QLabel(
+            "This display does not match the safe 2-byte EDID range-flag patch. "
+            "If FreeSync/VRR is turned on in your monitor OSD, please share the sanitized report "
+            "on GitHub or in the Reddit thread comments so this case can be investigated."
+        )
+        self.hb_msg.setTextFormat(Qt.TextFormat.PlainText)
+        self.hb_msg.setWordWrap(True)
+        self.hb_msg.setStyleSheet("font-size: 12px;")
+        hb_lay.addWidget(hb_title)
+        hb_lay.addWidget(self.hb_msg)
+        hb_btns = QHBoxLayout()
+        hb_btns.setSpacing(10)
+        self.btn_help_github = QPushButton("Copy && Report on GitHub")
+        self.btn_help_github.setObjectName("SecondaryBtn")
+        self.btn_help_github.clicked.connect(self.copy_and_open_github)
+        hb_btns.addWidget(self.btn_help_github)
+        self.btn_help_reddit = QPushButton("Copy && Open Reddit Thread")
+        self.btn_help_reddit.setObjectName("SecondaryBtn")
+        self.btn_help_reddit.clicked.connect(self.copy_and_open_reddit)
+        hb_btns.addWidget(self.btn_help_reddit)
+        hb_btns.addWidget(_make_info_btn(self, "feedback"))
+        hb_btns.addStretch(1)
+        hb_lay.addLayout(hb_btns)
+        self.help_banner.setVisible(False)
+        ov_lay.addWidget(self.help_banner)
+
         # Action Card
         action_card = QFrame()
         action_card.setObjectName("SectionCard")
@@ -756,6 +823,24 @@ class VrrDoctorWindow(QMainWindow):
         b_lay.addWidget(_with_info(self.btn_copy, self, "copy"))
         rep_lay.addWidget(banner)
 
+        fb_row = QHBoxLayout()
+        fb_row.setContentsMargins(2, 0, 2, 0)
+        fb_row.setSpacing(10)
+        fb_lbl = QLabel("Still no VRR? Share your sanitized report for investigation:")
+        fb_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        fb_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        fb_row.addWidget(fb_lbl, 1)
+        self.btn_rep_github = QPushButton("Copy && Report on GitHub")
+        self.btn_rep_github.setObjectName("SecondaryBtn")
+        self.btn_rep_github.clicked.connect(self.copy_and_open_github)
+        fb_row.addWidget(self.btn_rep_github)
+        self.btn_rep_reddit = QPushButton("Copy && Open Reddit Thread")
+        self.btn_rep_reddit.setObjectName("SecondaryBtn")
+        self.btn_rep_reddit.clicked.connect(self.copy_and_open_reddit)
+        fb_row.addWidget(self.btn_rep_reddit)
+        fb_row.addWidget(_make_info_btn(self, "feedback"))
+        rep_lay.addLayout(fb_row)
+
         self.report_box = QPlainTextEdit()
         self.report_box.setObjectName("ReportBox")
         self.report_box.setReadOnly(True)
@@ -783,6 +868,11 @@ class VrrDoctorWindow(QMainWindow):
             self.btn_test.setEnabled(False)
             self.btn_revert.setEnabled(False)
             self.btn_persist.setEnabled(False)
+            self.btn_copy.setEnabled(False)
+            self.btn_help_github.setEnabled(False)
+            self.btn_help_reddit.setEnabled(False)
+            self.btn_rep_github.setEnabled(False)
+            self.btn_rep_reddit.setEnabled(False)
             return
 
         rep = self._current_connector()
@@ -791,10 +881,16 @@ class VrrDoctorWindow(QMainWindow):
         self.btn_refresh.setEnabled(True)
         self.btn_update.setEnabled(True)
         self.btn_probe.setEnabled(has_rep)
+        self.btn_copy.setEnabled(has_rep)
+        self.btn_help_github.setEnabled(has_rep)
+        self.btn_help_reddit.setEnabled(has_rep)
+        self.btn_rep_github.setEnabled(has_rep)
+        self.btn_rep_reddit.setEnabled(has_rep)
         if not has_rep or rep is None:
             self.btn_test.setEnabled(False)
             self.btn_revert.setEnabled(False)
             self.btn_persist.setEnabled(False)
+            self.help_banner.setVisible(False)
             return
         patchable = bool(rep.edid and rep.edid.patchable_range_flag)
         has_bundle = rep.connector in self.bundles
@@ -967,10 +1063,25 @@ class VrrDoctorWindow(QMainWindow):
 
         if rep.vrr_capable == 1:
             self._set_pill("VRR CAPABLE", "#22c55e", "rgba(34, 197, 94, 0.16)")
+            self.help_banner.setVisible(False)
         elif patchable:
             self._set_pill("FIX AVAILABLE", "#f59e0b", "rgba(245, 158, 11, 0.16)")
+            self.help_banner.setVisible(False)
         else:
             self._set_pill("CHECK NEEDED", "#ef4444", "rgba(239, 68, 68, 0.16)")
+            if rep.edid is None:
+                self.hb_msg.setText(
+                    "This display's EDID could not be read, so automatic patching is unavailable. "
+                    "If FreeSync/VRR is turned on in your monitor OSD, please share the sanitized report "
+                    "on GitHub or in the Reddit thread comments so this case can be investigated."
+                )
+            else:
+                self.hb_msg.setText(
+                    "This display does not match the safe 2-byte EDID range-flag patch. "
+                    "If FreeSync/VRR is turned on in your monitor OSD, please share the sanitized report "
+                    "on GitHub or in the Reddit thread comments so this case can be investigated."
+                )
+            self.help_banner.setVisible(True)
 
         range_str = "n/a"
         flag_str = "n/a"
@@ -997,8 +1108,50 @@ class VrrDoctorWindow(QMainWindow):
         self.report_box.setPlainText(build_sanitized_report(self.sys_info, [rep]))
 
     def copy_report(self) -> None:
-        QApplication.clipboard().setText(self.report_box.toPlainText())
+        report = self.report_box.toPlainText()
+        if not report.strip():
+            self.statusBar().showMessage("No diagnostic report is ready to copy yet.")
+            return
+        QApplication.clipboard().setText(report)
         self.statusBar().showMessage("Copied sanitized report to clipboard (no serials/paths/usernames).")
+
+    def _copy_and_open_feedback(self, url: str, target_name: str) -> None:
+        report = self.report_box.toPlainText()
+        copied = bool(report.strip())
+        if copied:
+            QApplication.clipboard().setText(report)
+        qurl = QUrl(url, QUrl.ParsingMode.StrictMode)
+        if not _is_allowed_feedback_url(url) or not QDesktopServices.openUrl(qurl):
+            prefix = (
+                "Your sanitized report has been copied to the clipboard. "
+                if copied
+                else "No diagnostic report was ready to copy. "
+            )
+            _show_styled_message(
+                self,
+                title="Open Link Manually",
+                heading=f"Could Not Open {target_name}",
+                message=(
+                    f"{prefix}"
+                    f"Please open this link manually in your browser:\n\n{url}"
+                ),
+                kind="warning",
+            )
+            status_prefix = "Copied report — " if copied else ""
+            self.statusBar().showMessage(f"{status_prefix}could not launch browser for {target_name}.")
+            return
+        if copied:
+            self.statusBar().showMessage(
+                f"Copied sanitized report & opened {target_name}. Review and paste it when ready."
+            )
+        else:
+            self.statusBar().showMessage(f"Opened {target_name} (no report was ready to copy).")
+
+    def copy_and_open_github(self) -> None:
+        self._copy_and_open_feedback(GITHUB_ISSUE_URL, "GitHub Issues")
+
+    def copy_and_open_reddit(self) -> None:
+        self._copy_and_open_feedback(REDDIT_THREAD_URL, "the Reddit thread")
 
     def check_updates(self) -> None:
         if self._busy:

@@ -7,15 +7,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from vrr_doctor import __version__
 from vrr_doctor.actions import _ROOT_READ_VALIDATE_EDID, build_bazzite_install_plan
 from vrr_doctor.core import (
     ConnectorReport,
     SystemInfo,
     _check_cmdline_issues,
+    _detect_connector_driver,
     _max_displayid_hfreq_khz,
     _md_safe,
     _parse_amd_vsdb,
     analyze_edid,
+    apply_privileged_probe,
     build_sanitized_report,
     patch_edid_range_flag,
 )
@@ -140,13 +143,15 @@ class TestVrrDoctorCore(unittest.TestCase):
             session_type="wayland",
             desktop="KDE",
             gpu_summary=["Example GPU"],
-            cmdline_issues=_check_cmdline_issues("video=video=DP-1:SECRETVALUE"),
+            edid_firmware_override_active=True,
+            cmdline_issues=_check_cmdline_issues("drm.edid_firmware=DP-1:SECRETEDID video=video=DP-1:SECRETVALUE"),
         )
         rep = ConnectorReport(
             card="card1",
             connector="card1-DP-1",
             short_name="DP-1",
             connector_id=1,
+            driver="amdgpu",
             enabled="enabled",
             modes_sample=["2560x1440"],
             vrr_capable=0,
@@ -154,12 +159,13 @@ class TestVrrDoctorCore(unittest.TestCase):
             colorspace="BT2020_RGB",
             subconnector="Native",
             hdr_metadata_active=True,
-            vrr_range_min=0,
-            vrr_range_max=0,
-            dpcd_rev=0x12,
-            dpcd_max_downspread=0xC0,
-            dpcd_ignore_msa=True,
-            dpcd_ext_ignore_msa=True,
+            probe_executed=False,
+            vrr_range_min=None,
+            vrr_range_max=None,
+            dpcd_rev=None,
+            dpcd_max_downspread=None,
+            dpcd_ignore_msa=None,
+            dpcd_ext_ignore_msa=None,
             kde_vrr_policy="Never",
             edid=info,
             edid_path="/sys/class/drm/card1-DP-1/edid",
@@ -169,9 +175,104 @@ class TestVrrDoctorCore(unittest.TestCase):
         md = build_sanitized_report(sys_info, [rep])
         self.assertNotIn("TOPSECRET123", md)
         self.assertNotIn("SECRETVALUE", md)
+        self.assertNotIn("SECRETEDID", md)
         self.assertNotIn("deadbeef", md.lower())
         self.assertNotIn("/home/", md)
         self.assertEqual(_md_safe("foo`bar\nbaz"), "foobarbaz")
+        self.assertIn(f"bc250-vrr-diagnostics v{__version__}", md)
+        self.assertIn("**`drm.edid_firmware` cmdline active:** `yes`", md)
+        self.assertIn("**Kernel driver:** `amdgpu`", md)
+        self.assertIn("**Top mode:** `2560x1440`", md)
+        self.assertIn("**Deep probe (debugfs/DPCD):** `not run`", md)
+        self.assertIn("**Extension blocks:** `none`", md)
+
+        # After probe runs with missing values, report marks them unavailable explicitly
+        apply_privileged_probe(rep, {})
+        md_unavail = build_sanitized_report(sys_info, [rep])
+        self.assertIn("**Debugfs `vrr_range`:** `unavailable`", md_unavail)
+        self.assertIn("**DPCD `0x00007`:** `unavailable`", md_unavail)
+
+        # After probe runs with values, report prints exact values
+        apply_privileged_probe(
+            rep,
+            {
+                "vrr_range_min": 48,
+                "vrr_range_max": 165,
+                "dpcd_rev": 0x12,
+                "dpcd_max_downspread": 0xC0,
+                "dpcd_ignore_msa": True,
+                "dpcd_ext_ignore_msa": True,
+            },
+        )
+        md_probed = build_sanitized_report(sys_info, [rep])
+        self.assertIn("**Debugfs `vrr_range`:** `48-165 Hz`", md_probed)
+        self.assertIn("**DPCD `0x00007`:** `0xc0` (`IGNORE_MSA_TIMING_PARAM=True`)", md_probed)
+
+    def test_analyze_edid_records_extension_blocks(self) -> None:
+        base = bytearray(_make_synthetic_edid())
+        base[0x7E] = 2
+        base[0x7F] = (256 - (sum(base[:0x7F]) % 256)) % 256
+
+        cta = bytearray(128)
+        cta[0] = 0x02
+        cta[1] = 0x03
+        cta[2] = 0x04
+        cta[0x7F] = (256 - (sum(cta[:0x7F]) % 256)) % 256
+
+        did = bytearray(128)
+        did[0] = 0x70
+        did[1] = 0x20
+        did[0x7F] = (256 - (sum(did[:0x7F]) % 256)) % 256
+
+        info = analyze_edid(bytes(base + cta + did))
+        self.assertTrue(info.checksums_ok)
+        self.assertEqual(info.extension_blocks, ["CTA-861 rev3", "DisplayID v2.0"])
+
+        # Two CTA-861 blocks with distinct AMD VSDBs (first-match wins) + unknown tag 0xF0
+        def _cta_with_amd_vsdb(min_hz: int, max_hz: int) -> bytes:
+            blk = bytearray(128)
+            blk[0] = 0x02
+            blk[1] = 0x03
+            blk[2] = 13  # dtd_start (header 4 + 9-byte VSDB)
+            blk[4] = (3 << 5) | 8  # tag=3 (VSDB), payload len=8
+            blk[5:8] = b"\x1a\x00\x00"  # AMD OUI (little-endian)
+            blk[8] = 0x01  # version
+            blk[9] = 0x01  # caps
+            blk[10] = min_hz
+            blk[11] = max_hz
+            blk[12] = 0x00
+            blk[0x7F] = (256 - (sum(blk[:0x7F]) % 256)) % 256
+            return bytes(blk)
+
+        base3 = bytearray(_make_synthetic_edid())
+        base3[0x7E] = 3
+        base3[0x7F] = (256 - (sum(base3[:0x7F]) % 256)) % 256
+        unk = bytearray(128)
+        unk[0] = 0xF0
+        unk[0x7F] = (256 - (sum(unk[:0x7F]) % 256)) % 256
+
+        info3 = analyze_edid(bytes(base3) + _cta_with_amd_vsdb(48, 165) + _cta_with_amd_vsdb(60, 120) + bytes(unk))
+        self.assertTrue(info3.checksums_ok)
+        self.assertTrue(info3.has_amd_vsdb)
+        self.assertEqual(info3.amd_vsdb_min_hz, 48)
+        self.assertEqual(info3.amd_vsdb_max_hz, 165)
+        self.assertEqual(info3.extension_blocks, ["CTA-861 rev3", "CTA-861 rev3", "0xf0"])
+
+    def test_detect_connector_driver_and_edid_fw_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            conn_dir = Path(td) / "card1-DP-1"
+            (conn_dir / "device").mkdir(parents=True)
+            self.assertIsNone(_detect_connector_driver(conn_dir))
+
+            fake_drv = Path(td) / "bus" / "drivers" / "amdgpu"
+            fake_drv.mkdir(parents=True)
+            os.symlink(fake_drv, conn_dir / "device" / "driver")
+            self.assertEqual(_detect_connector_driver(conn_dir), "amdgpu")
+
+        # Verify False renders `no` and non-prefix tokens do not match
+        self.assertFalse(any(t.startswith("drm.edid_firmware=") for t in "foo=drm.edid_firmware=bar".split()))
+        sys_no = SystemInfo("Example Linux", "7.0", False, False, False, "wayland", "KDE", [], False, [])
+        self.assertIn("**`drm.edid_firmware` cmdline active:** `no`", build_sanitized_report(sys_no, []))
 
     def test_root_edid_validator_rejects_symlinks_and_bad_edid(self) -> None:
         ns: dict = {}
@@ -200,6 +301,7 @@ class TestVrrDoctorCore(unittest.TestCase):
             connector="card1-DP-1",
             short_name="DP-1",
             connector_id=1,
+            driver="amdgpu",
             enabled="enabled",
             modes_sample=[],
             vrr_capable=0,
@@ -207,6 +309,7 @@ class TestVrrDoctorCore(unittest.TestCase):
             colorspace=None,
             subconnector="Native",
             hdr_metadata_active=False,
+            probe_executed=False,
             vrr_range_min=None,
             vrr_range_max=None,
             dpcd_rev=None,
@@ -219,9 +322,9 @@ class TestVrrDoctorCore(unittest.TestCase):
             dp_aux_path=None,
             findings=[],
         )
-        no_regen = SystemInfo("Bazzite", "7.0", True, True, False, "wayland", "KDE", [], [])
+        no_regen = SystemInfo("Bazzite", "7.0", True, True, False, "wayland", "KDE", [], False, [])
         self.assertFalse(build_bazzite_install_plan(no_regen, rep, Path("/tmp/x.bin"))["supported"])
-        ok_sys = SystemInfo("Bazzite", "7.0", True, True, True, "wayland", "KDE", [], [])
+        ok_sys = SystemInfo("Bazzite", "7.0", True, True, True, "wayland", "KDE", [], False, [])
         self.assertTrue(build_bazzite_install_plan(ok_sys, rep, Path("/tmp/x.bin"))["supported"])
 
 

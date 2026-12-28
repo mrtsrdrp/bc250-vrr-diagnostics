@@ -1,0 +1,72 @@
+name: Diagnostic Report (VRR / FreeSync)
+description: Share a sanitized BC250 VRR Diagnostics report for an unsupported or unfixed display.
+title: "[Report] "
+labels: ["diagnostic-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing your report! **Privacy reminder:**
+        - Paste only the sanitized text from the **Shareable Report** tab (or `vrr-doctor-cli report`).
+        - **Do NOT attach raw EDID `.bin` dumps**, serial numbers, or unredacted system logs.
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Sanitized Shareable Report
+      description: Paste the markdown output from BC250 VRR Diagnostics here.
+      render: markdown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection type
+      options:
+        - DisplayPort (native DP)
+        - DisplayPort to HDMI adapter
+        - HDMI
+        - USB-C / Dock
+        - Other / Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: osd_vrr
+    attributes:
+      label: Monitor OSD FreeSync / Adaptive-Sync setting
+      options:
+        - Enabled
+        - Disabled
+        - Not available / Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: works_elsewhere
+    attributes:
+      label: Does VRR / FreeSync work on Windows (or another OS)?
+      options:
+        - Yes
+        - No
+        - Not tested
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deep_probe
+    attributes:
+      label: Did you run Deep Probe (DPCD / debugfs) before copying the report?
+      options:
+        - Yes
+        - No / Cancelled
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes (optional)
+      description: Cable/adapter details, distro tweaks, what you already tried, or anything else helpful.

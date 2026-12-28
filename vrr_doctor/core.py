@@ -14,6 +14,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
+from . import __version__
+
 # DRM ioctl constants (Linux x86_64/arm64 standard layout)
 DRM_IOCTL_MODE_GETCONNECTOR = 0xC05064A7
 DRM_IOCTL_MODE_GETPROPERTY = 0xC04064AA
@@ -102,6 +104,7 @@ class EdidAnalysis:
     amd_vsdb_max_hz: Optional[int]
     amd_vsdb_caps: Optional[int]
     has_displayid_vrr_block: bool
+    extension_blocks: list[str]
     max_mode_hfreq_khz: Optional[float]
     patchable_range_flag: bool
     patch_reason: str
@@ -114,6 +117,7 @@ class ConnectorReport:
     connector: str
     short_name: str
     connector_id: Optional[int]
+    driver: Optional[str]
     enabled: str
     modes_sample: list[str]
     vrr_capable: Optional[int]
@@ -121,6 +125,7 @@ class ConnectorReport:
     colorspace: Optional[str]
     subconnector: Optional[str]
     hdr_metadata_active: bool
+    probe_executed: bool
     vrr_range_min: Optional[int]
     vrr_range_max: Optional[int]
     dpcd_rev: Optional[int]
@@ -144,6 +149,7 @@ class SystemInfo:
     session_type: str
     desktop: str
     gpu_summary: list[str]
+    edid_firmware_override_active: bool
     cmdline_issues: list[str]
 
 
@@ -304,12 +310,22 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
                 )
 
     has_vsdb, vsdb_min, vsdb_max, vsdb_caps = False, None, None, None
+    extension_blocks: list[str] = []
     ext_count = data[0x7E]
     for blk in range(1, min(ext_count + 1, blocks)):
-        found, mn, mx, caps = _parse_amd_vsdb(data[blk * 128 : (blk + 1) * 128])
-        if found:
-            has_vsdb, vsdb_min, vsdb_max, vsdb_caps = found, mn, mx, caps
-            break
+        ext = data[blk * 128 : (blk + 1) * 128]
+        tag = ext[0]
+        if tag == 0x02:
+            extension_blocks.append(f"CTA-861 rev{ext[1]}")
+            found, mn, mx, caps = _parse_amd_vsdb(ext)
+            if found and not has_vsdb:
+                has_vsdb, vsdb_min, vsdb_max, vsdb_caps = found, mn, mx, caps
+        elif tag == 0x70:
+            ver_maj = (ext[1] >> 4) & 0x0F
+            ver_min = ext[1] & 0x0F
+            extension_blocks.append(f"DisplayID v{ver_maj}.{ver_min}")
+        else:
+            extension_blocks.append(f"0x{tag:02x}")
 
     has_did_vrr = _has_displayid_vrr(data)
     max_mode_hfreq = _max_displayid_hfreq_khz(data)
@@ -353,6 +369,7 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
         amd_vsdb_max_hz=vsdb_max,
         amd_vsdb_caps=vsdb_caps,
         has_displayid_vrr_block=has_did_vrr,
+        extension_blocks=extension_blocks,
         max_mode_hfreq_khz=max_mode_hfreq,
         patchable_range_flag=patchable,
         patch_reason=reason,
@@ -514,6 +531,7 @@ def scan_system() -> SystemInfo:
             pass
 
     cmdline = _read_text(Path("/proc/cmdline"))
+    edid_fw_active = any(tok.startswith("drm.edid_firmware=") for tok in cmdline.split())
     return SystemInfo(
         os_pretty=os_pretty,
         kernel_release=kernel_release,
@@ -523,8 +541,19 @@ def scan_system() -> SystemInfo:
         session_type=_md_safe(os.environ.get("XDG_SESSION_TYPE", "unknown")),
         desktop=_md_safe(os.environ.get("XDG_CURRENT_DESKTOP", "unknown")),
         gpu_summary=_detect_gpu_summary(),
+        edid_firmware_override_active=edid_fw_active,
         cmdline_issues=_check_cmdline_issues(cmdline),
     )
+
+
+def _detect_connector_driver(conn_dir: Path) -> Optional[str]:
+    drv_link = conn_dir / "device" / "driver"
+    try:
+        if drv_link.exists():
+            return _md_safe(drv_link.resolve().name) or None
+    except OSError:
+        return None
+    return None
 
 
 def _find_dp_aux_device(conn_dir: Path) -> Optional[str]:
@@ -687,6 +716,7 @@ def scan_connectors() -> list[ConnectorReport]:
             connector=entry.name,
             short_name=short_name,
             connector_id=connector_id,
+            driver=_detect_connector_driver(entry),
             enabled=enabled,
             modes_sample=modes_sample,
             vrr_capable=int(vrr_capable) if isinstance(vrr_capable, int) else None,
@@ -694,6 +724,7 @@ def scan_connectors() -> list[ConnectorReport]:
             colorspace=str(colorspace) if colorspace is not None else None,
             subconnector=str(subconnector) if subconnector is not None else None,
             hdr_metadata_active=hdr_active,
+            probe_executed=False,
             vrr_range_min=None,
             vrr_range_max=None,
             dpcd_rev=None,
@@ -714,16 +745,17 @@ def scan_connectors() -> list[ConnectorReport]:
 
 def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> None:
     """Attach optional elevated debugfs/DPCD probe results to a ConnectorReport."""
+    rep.probe_executed = True
     if "vrr_range_min" in probe_json and "vrr_range_max" in probe_json:
         rep.vrr_range_min = probe_json["vrr_range_min"]
         rep.vrr_range_max = probe_json["vrr_range_max"]
     if "dpcd_rev" in probe_json:
         rep.dpcd_rev = probe_json["dpcd_rev"]
-    if "dpcd_max_downspread" in probe_json:
+    if "dpcd_max_downspread" in probe_json and probe_json["dpcd_max_downspread"] is not None:
         val = probe_json["dpcd_max_downspread"]
         rep.dpcd_max_downspread = val
         rep.dpcd_ignore_msa = bool(val & 0x40)
-    if "dpcd_ext_max_downspread" in probe_json:
+    if "dpcd_ext_max_downspread" in probe_json and probe_json["dpcd_ext_max_downspread"] is not None:
         val = probe_json["dpcd_ext_max_downspread"]
         rep.dpcd_ext_ignore_msa = bool(val & 0x40)
     rep.findings = _build_findings(rep)
@@ -736,9 +768,10 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
     display UUIDs, PCI slot IDs, raw cmdline values, and raw EDID bytes.
     """
     lines = [
-        "## vrr-doctor Diagnostic Report (Sanitized)",
+        "## BC250 VRR Diagnostics Report (Sanitized)",
         "",
         "### System",
+        f"- **Tool:** `bc250-vrr-diagnostics v{__version__}`",
         f"- **OS:** {_md_safe(sys_info.os_pretty)}",
         f"- **Kernel:** `{_md_safe(sys_info.kernel_release)}`",
         f"- **OSTree / Immutable:** {'yes' if sys_info.is_ostree else 'no'}",
@@ -749,37 +782,49 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
         [
             f"- **Session:** `{_md_safe(sys_info.session_type)}` / `{_md_safe(sys_info.desktop)}`",
             f"- **GPU:** {', '.join(_md_safe(g) for g in sys_info.gpu_summary) if sys_info.gpu_summary else 'unknown'}",
+            f"- **`drm.edid_firmware` cmdline active:** `{'yes' if sys_info.edid_firmware_override_active else 'no'}`",
         ]
     )
     for issue in sys_info.cmdline_issues:
         lines.append(f"- **Cmdline note:** {_md_safe(issue)}")
 
     for rep in connectors:
+        top_mode = _md_safe(rep.modes_sample[0]) if rep.modes_sample else "unknown"
         lines.extend(
             [
                 "",
                 f"### Connector: `{_md_safe(rep.short_name)}`",
-                f"- **Subconnector:** `{_md_safe(rep.subconnector or 'unknown')}`",
+                f"- **Kernel driver:** `{_md_safe(rep.driver or 'unknown')}`",
+                f"- **Subconnector:** `{_md_safe(rep.subconnector or 'unknown')}` | **Top mode:** `{top_mode}`",
                 f"- **DRM `vrr_capable`:** `{rep.vrr_capable}`",
                 f"- **Color / HDR:** `max_bpc={rep.max_bpc}`, `colorspace={_md_safe(rep.colorspace or 'unknown')}`, `hdr_meta={rep.hdr_metadata_active}`",
             ]
         )
-        if rep.vrr_range_min is not None and rep.vrr_range_max is not None:
-            lines.append(f"- **Debugfs `vrr_range`:** `{rep.vrr_range_min}-{rep.vrr_range_max} Hz`")
-        if rep.dpcd_max_downspread is not None:
-            lines.append(
-                f"- **DPCD `0x00007`:** `0x{rep.dpcd_max_downspread:02x}` "
-                f"(`IGNORE_MSA_TIMING_PARAM={rep.dpcd_ignore_msa}`)"
-            )
+        if not rep.probe_executed:
+            lines.append("- **Deep probe (debugfs/DPCD):** `not run`")
+        else:
+            if rep.vrr_range_min is not None and rep.vrr_range_max is not None:
+                lines.append(f"- **Debugfs `vrr_range`:** `{rep.vrr_range_min}-{rep.vrr_range_max} Hz`")
+            else:
+                lines.append("- **Debugfs `vrr_range`:** `unavailable`")
+            if rep.dpcd_max_downspread is not None:
+                lines.append(
+                    f"- **DPCD `0x00007`:** `0x{rep.dpcd_max_downspread:02x}` "
+                    f"(`IGNORE_MSA_TIMING_PARAM={rep.dpcd_ignore_msa}`)"
+                )
+            else:
+                lines.append("- **DPCD `0x00007`:** `unavailable`")
         if rep.kde_vrr_policy is not None:
             lines.append(f"- **KDE `vrrPolicy`:** `{_md_safe(rep.kde_vrr_policy)}`")
         if rep.edid:
             e = rep.edid
+            exts = ", ".join(_md_safe(x) for x in e.extension_blocks) if e.extension_blocks else "none"
             lines.append(
                 f"- **Monitor:** `{_md_safe(e.manufacturer)}` `{_md_safe(e.model_name)}` "
                 f"(EDID `1.{e.revision}`, {e.size} bytes, checksums_ok={e.checksums_ok}, "
                 f"continuous_freq={e.continuous_freq})"
             )
+            lines.append(f"- **Extension blocks:** `{exts}`")
             if e.range_desc:
                 rd = e.range_desc
                 fname = EDID_RANGE_FLAG_NAMES.get(rd.flags, f"0x{rd.flags:02x}")
@@ -795,6 +840,6 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
 
         lines.append("- **Findings:**")
         for level, msg in rep.findings:
-            lines.append(f"  - [{level.upper()}] {msg}")
+            lines.append(f"  - [{_md_safe(level.upper())}] {_md_safe(msg)}")
 
     return "\n".join(lines) + "\n"
