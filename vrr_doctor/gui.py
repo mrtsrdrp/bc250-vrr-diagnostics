@@ -281,8 +281,8 @@ _INFO_TEXTS = {
         "Copy Report",
         "Copies a clean, privacy-safe summary of your setup so you can paste it into a GitHub issue "
         "or Reddit comment (whether asking for help or confirming a monitor works).\n\n"
-        "If you haven't run Deep Probe yet, you'll be asked if you want to run it first so the report "
-        "is complete.\n\n"
+        "If you haven't run Deep Probe or VRR Log yet, you'll be asked if you want to run them "
+        "first so your report is complete.\n\n"
         "Never includes serial numbers, usernames, hostnames, home paths, display UUIDs, PCI slots, "
         "raw cmdline values, or raw EDID dumps.",
     ),
@@ -1289,6 +1289,7 @@ class VrrDoctorWindow(QMainWindow):
         overview_items = build_overview_items(rep, sys_info=self.sys_info)
         basic_items = [it for it in overview_items if it.section == "basic"]
         probe_items = [it for it in overview_items if it.section == "probe"]
+        log_items = [it for it in overview_items if it.section == "log"]
 
         self.findings_lay.addWidget(_make_section_header("Automatic Checks · Read-Only (no password)"))
         for item in basic_items:
@@ -1309,66 +1310,133 @@ class VrrDoctorWindow(QMainWindow):
         )
         for item in probe_items:
             self.findings_lay.addWidget(_make_overview_row(self, item))
+
+        if rep.kernel_vrr_log is None:
+            log_pill, log_color = "Not captured yet", "#94a3b8"
+        elif rep.kernel_vrr_log.get("restore_failed"):
+            log_pill, log_color = "Restore warning", "#ef4444"
+        elif rep.kernel_vrr_log.get("replug_detected") is False:
+            log_pill, log_color = "Timed out", "#f59e0b"
+        elif rep.log_cached:
+            log_pill, log_color = "Cached · re-run after OSD changes", "#38bdf8"
+        else:
+            log_pill, log_color = "Captured", "#22c55e"
+        self.findings_lay.addWidget(
+            _make_section_header(
+                "Live VRR Log · Replug Capture",
+                pill_text=log_pill,
+                pill_color=log_color,
+            )
+        )
+        for item in log_items:
+            self.findings_lay.addWidget(_make_overview_row(self, item))
         self.findings_lay.addStretch(1)
 
         patch_note = rep.edid.patch_reason if rep.edid else "EDID unavailable."
         self.patch_status_lbl.setText(patch_note)
         self.report_box.setPlainText(build_sanitized_report(self.sys_info, [rep]))
 
-    def _confirm_without_deep_probe(self, anyway_label: str) -> bool:
-        """Warn when copying/sharing any report without Deep Probe data.
+    def _confirm_missing_diagnostics(self, anyway_label: str) -> bool:
+        """Prompt when copying/sharing a report missing Deep Probe and/or VRR Log.
 
-        Returns True to proceed copying/sharing now, False if cancelled or Deep Probe was started.
+        Returns True to proceed copying/sharing now, False if cancelled or a check was started.
         """
         rep = self._current_connector()
-        if rep is None or rep.probe_executed:
+        if rep is None:
+            return True
+        missing_probe = not rep.probe_executed
+        missing_log = (
+            rep.kernel_vrr_log is None
+            or rep.kernel_vrr_log.get("replug_detected") is False
+        )
+        if not missing_probe and not missing_log:
             return True
 
         is_dp = rep.short_name.startswith("DP-")
-        if is_dp:
-            missing_block = (
-                "• Kernel debugfs vrr_range (the exact Hz range the kernel accepted or rejected as 0–0 Hz)\n"
-                "• DisplayPort DPCD 0x00007 & 0x02207 (whether your monitor advertises "
-                "IGNORE_MSA_TIMING_PARAM=True over the cable, or has FreeSync/Adaptive-Sync disabled "
-                "in the monitor OSD)"
-            )
-        else:
-            missing_block = (
-                "• Kernel debugfs vrr_range (the exact Hz range the kernel accepted or rejected as 0–0 Hz)\n\n"
-                "(DisplayPort DPCD checks apply only to DP outputs.)"
+        is_working = rep.vrr_capable == 1
+        both_missing = missing_probe and missing_log
+
+        bullets: list[str] = []
+        if missing_probe:
+            if is_dp:
+                bullets.append(
+                    "• Deep Probe (DPCD): the refresh-rate range (Hz) Linux accepted and whether your "
+                    "monitor allows FreeSync over the DisplayPort cable."
+                )
+            else:
+                bullets.append(
+                    "• Deep Probe: the exact refresh-rate range (Hz) Linux accepted for VRR "
+                    "(DPCD checks apply only to DisplayPort outputs)."
+                )
+        if missing_log:
+            bullets.append(
+                "• VRR Log (cable replug): the exact yes/no decision your graphics driver made when "
+                "your monitor connected (takes ~10s, unplug & plug back in once)."
             )
 
-        subj = "these values are" if is_dp else "this value is"
-        ref = "those values" if is_dp else "this value"
-        if rep.vrr_capable == 1:
-            impact = (
-                f"Even though VRR is currently reported as capable (1), {subj} needed to fully "
-                "confirm a working setup and diagnose intermittent issues (flickering, blanking, or "
-                "refresh-range mismatches)."
+        if both_missing:
+            title = "Complete Report Recommended" if is_working else "Deep Probe & VRR Log Needed"
+            heading = (
+                "Add Deep Probe & VRR Log If Possible"
+                if is_working
+                else "Please Run Deep Probe & VRR Log First"
             )
+            accept_text = "Run Deep Probe First"
+            action = "probe"
+            after_note = "After Deep Probe finishes, click VRR Log right next to it for the full report."
+        elif missing_probe:
+            title = "Deep Probe Recommended" if is_working else "Deep Probe Needed"
+            heading = "Run Deep Probe If Possible" if is_working else "Please Run Deep Probe First"
+            accept_text = "Run Deep Probe First"
+            action = "probe"
+            after_note = ""
+        else:
+            title = "VRR Log Recommended" if is_working else "VRR Log Needed"
+            heading = "Run VRR Log If Possible" if is_working else "Please Run VRR Log First"
+            accept_text = "Run VRR Log First"
+            action = "log"
+            after_note = ""
+
+        missing_text = "\n".join(bullets)
+        noun = "checks" if both_missing else "check"
+        pron = "these" if both_missing else "this"
+        if is_working:
             kind = "info"
-        else:
-            impact = (
-                f"Without {ref}, support is limited — we cannot fully confirm whether the blocker is your "
-                "EDID, a monitor OSD setting, or a driver/firmware quirk, so troubleshooting usually takes "
-                "an extra round trip."
+            lead = (
+                f"VRR is already working on this display — if possible, please include the missing "
+                f"{noun} below so we have a complete reference report for your monitor:"
             )
+            tail = (
+                "Totally optional, and both checks keep your personal info private."
+                if both_missing
+                else "Totally optional, and this check keeps your personal info private."
+            )
+        else:
             kind = "warning"
+            status_lead = (
+                "VRR status could not be confirmed on this display yet."
+                if rep.vrr_capable is None
+                else "VRR is not working on this display yet."
+            )
+            lead = (
+                f"{status_lead} Please run the missing {noun} below "
+                "before sending your report — otherwise troubleshooting is very limited:"
+            )
+            tail = f"Running {pron} first usually lets us pinpoint the exact blocker on the first try."
 
-        msg = (
-            "Deep Probe has not been run yet for this display, so this report is missing:\n\n"
-            f"{missing_block}\n\n"
-            f"{impact}\n\n"
-            "Deep Probe is read-only and makes no changes (asks for your password once)."
-        )
+        parts = [lead, missing_text]
+        if after_note:
+            parts.append(after_note)
+        parts.append(tail)
+        msg = "\n\n".join(parts)
 
         dlg = StyledDialog(
             self,
-            window_title="Deep Probe Recommended",
-            heading="Deep Probe Has Not Been Run",
+            window_title=title,
+            heading=heading,
             message=msg,
             kind=kind,
-            accept_text="Run Deep Probe First",
+            accept_text=accept_text,
             middle_text=anyway_label,
             cancel_text="Cancel",
             default_accept=False,
@@ -1378,7 +1446,10 @@ class VrrDoctorWindow(QMainWindow):
         if rc == 2:
             return True
         if rc == QDialog.DialogCode.Accepted:
-            self.deep_probe()
+            if action == "probe":
+                self.deep_probe()
+            else:
+                self.capture_vrr_log()
             return False
         return False
 
@@ -1387,7 +1458,7 @@ class VrrDoctorWindow(QMainWindow):
         if not report.strip():
             self.statusBar().showMessage("No diagnostic report is ready to copy yet.")
             return
-        if not self._confirm_without_deep_probe("Copy Anyway"):
+        if not self._confirm_missing_diagnostics("Copy Anyway"):
             return
         QApplication.clipboard().setText(report)
         self.statusBar().showMessage("Copied sanitized report to clipboard (no serials/paths/usernames).")
@@ -1395,7 +1466,7 @@ class VrrDoctorWindow(QMainWindow):
     def _copy_and_open_feedback(self, url: str, target_name: str) -> None:
         report = self.report_box.toPlainText()
         copied = bool(report.strip())
-        if copied and not self._confirm_without_deep_probe("Copy && Open Anyway"):
+        if copied and not self._confirm_missing_diagnostics("Copy && Open Anyway"):
             return
         if copied:
             QApplication.clipboard().setText(report)

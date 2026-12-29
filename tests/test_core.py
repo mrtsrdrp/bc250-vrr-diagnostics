@@ -380,7 +380,7 @@ class TestVrrDoctorCore(unittest.TestCase):
         apply_privileged_probe(old_no_edid, {"dpcd_max_downspread": 0x80})
         self.assertFalse(carry_forward_probe(old_no_edid, _make_rep("card1-DP-1", edid_a)))
 
-    def test_build_overview_items_two_sections_and_help(self) -> None:
+    def test_build_overview_items_three_sections_and_help(self) -> None:
         edid = analyze_edid(_make_synthetic_edid(range_flags=0x01))
         rep = ConnectorReport(
             card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
@@ -391,13 +391,15 @@ class TestVrrDoctorCore(unittest.TestCase):
             kde_vrr_policy="Automatic", edid=edid, edid_path="", dp_aux_path=None, findings=[],
         )
 
-        # Before Deep Probe: basic populated, all 3 probe rows pending
+        # Before Deep Probe: basic populated, 3 probe rows + 1 log row pending
         before = build_overview_items(rep)
         basic = [i for i in before if i.section == "basic"]
         probe = [i for i in before if i.section == "probe"]
+        log_sec = [i for i in before if i.section == "log"]
         self.assertTrue(len(basic) >= 5)
-        self.assertEqual([i.key for i in probe], ["probe_vrr_range", "probe_dpcd_base", "probe_dpcd_ext", "probe_kernel_log"])
-        self.assertTrue(all(i.level == "pending" for i in probe))
+        self.assertEqual([i.key for i in probe], ["probe_vrr_range", "probe_dpcd_base", "probe_dpcd_ext"])
+        self.assertEqual([i.key for i in log_sec], ["probe_kernel_log"])
+        self.assertTrue(all(i.level == "pending" for i in probe + log_sec))
         for it in before:
             self.assertTrue(it.label and it.summary and it.what_it_is and it.what_it_means)
 
@@ -418,8 +420,12 @@ class TestVrrDoctorCore(unittest.TestCase):
             {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_rev": 0x12, "dpcd_max_downspread": 0xC0, "dpcd_ext_max_downspread": 0xC0},
         )
         p_ok = {i.key: i for i in build_overview_items(rep) if i.section == "probe"}
-        self.assertTrue(all(i.level == "ok" for k, i in p_ok.items() if k != "probe_kernel_log"))
-        self.assertEqual(p_ok["probe_kernel_log"].level, "pending")
+        self.assertTrue(all(i.level == "ok" for i in p_ok.values()))
+        l_pend = {i.key: i for i in build_overview_items(rep) if i.section == "log"}
+        self.assertEqual(l_pend["probe_kernel_log"].level, "pending")
+        apply_kernel_vrr_log(rep, {"saw_caps_line": True, "vrr_capable": 1, "min_vfreq": 48, "max_vfreq": 165})
+        l_done = {i.key: i for i in build_overview_items(rep) if i.section == "log"}
+        self.assertEqual(l_done["probe_kernel_log"].level, "ok")
 
         # Extended cap absent (normal DP 1.2) -> info; disagreement -> warn
         apply_privileged_probe(rep, {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_max_downspread": 0xC0})
@@ -630,7 +636,15 @@ class TestVrrDoctorCore(unittest.TestCase):
         )
         self.assertTrue(carry_forward_probe(rep, new_rep))
         self.assertEqual(new_rep.kernel_vrr_log["signal"], 32)
-        self.assertTrue(new_rep.probe_cached)
+        self.assertFalse(new_rep.probe_cached)
+        self.assertTrue(new_rep.log_cached)
+        # Running Deep Probe clears probe_cached but leaves log_cached True
+        apply_privileged_probe(new_rep, {"dpcd_max_downspread": 0xC0})
+        self.assertFalse(new_rep.probe_cached)
+        self.assertTrue(new_rep.log_cached)
+        # Running fresh VRR Log clears log_cached
+        apply_kernel_vrr_log(new_rep, {"saw_caps_line": True, "vrr_capable": 1})
+        self.assertFalse(new_rep.log_cached)
 
         # Negative carry-forward test: different EDID drops kernel_vrr_log too
         other_edid = analyze_edid(_make_synthetic_edid(range_flags=0x00))

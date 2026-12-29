@@ -141,6 +141,7 @@ class ConnectorReport:
     dp_aux_path: Optional[str]
     findings: list[tuple[str, str]]  # (level: ok|warn|error|info, message)
     probe_cached: bool = False
+    log_cached: bool = False
     kernel_vrr_log: Optional[dict[str, Any]] = None
 
 
@@ -162,7 +163,7 @@ class SystemInfo:
 @dataclasses.dataclass
 class OverviewItem:
     key: str
-    section: str  # "basic" | "probe"
+    section: str  # "basic" | "probe" | "log"
     level: str  # "ok" | "warn" | "error" | "info" | "pending"
     label: str
     summary: str
@@ -1316,7 +1317,7 @@ def build_overview_items(
         items.append(
             OverviewItem(
                 key="probe_kernel_log",
-                section="probe",
+                section="log",
                 level="pending",
                 label="Kernel VRR Decision Log",
                 summary="Optional — click VRR Log above",
@@ -1334,11 +1335,11 @@ def build_overview_items(
         ksum = _format_kernel_vrr_log(rep.kernel_vrr_log)
         kvc = rep.kernel_vrr_log.get("vrr_capable")
         klevel = "ok" if kvc == 1 else ("error" if kvc == 0 else "info")
-        cached_k = " Cached from prior run — re-scan after OSD/cable changes." if rep.probe_cached else ""
+        cached_k = " Cached from prior run — re-run VRR Log after OSD/cable changes." if rep.log_cached else ""
         items.append(
             OverviewItem(
                 key="probe_kernel_log",
-                section="probe",
+                section="log",
                 level=klevel,
                 label="Kernel VRR Decision Log",
                 summary=ksum,
@@ -1484,6 +1485,7 @@ def apply_kernel_vrr_log(rep: ConnectorReport, log_data: dict[str, Any]) -> None
         if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 100000:
             cleaned[key] = val
     rep.kernel_vrr_log = cleaned
+    rep.log_cached = False
 
 
 def carry_forward_probe(old: ConnectorReport, new: ConnectorReport) -> bool:
@@ -1502,6 +1504,7 @@ def carry_forward_probe(old: ConnectorReport, new: ConnectorReport) -> bool:
         return False
     if old.probe_executed:
         new.probe_executed = True
+        new.probe_cached = True
         new.vrr_range_min = old.vrr_range_min
         new.vrr_range_max = old.vrr_range_max
         new.dpcd_rev = old.dpcd_rev
@@ -1510,7 +1513,7 @@ def carry_forward_probe(old: ConnectorReport, new: ConnectorReport) -> bool:
         new.dpcd_ext_ignore_msa = old.dpcd_ext_ignore_msa
     if old.kernel_vrr_log is not None:
         new.kernel_vrr_log = dict(old.kernel_vrr_log)
-    new.probe_cached = True
+        new.log_cached = True
     new.findings = _build_findings(new)
     return True
 
