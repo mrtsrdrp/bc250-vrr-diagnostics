@@ -48,8 +48,8 @@ body:
     attributes:
       label: Does VRR / FreeSync work on Windows (or another OS)?
       options:
-        - Yes
-        - No
+        - "Yes"
+        - "No"
         - Not tested
     validations:
       required: true
@@ -59,7 +59,7 @@ body:
     attributes:
       label: Did you run Deep Probe (DPCD / debugfs) before copying the report?
       options:
-        - Yes
+        - "Yes"
         - No / Cancelled
         - Not sure
     validations:
