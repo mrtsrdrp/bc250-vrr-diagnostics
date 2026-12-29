@@ -17,14 +17,18 @@ from vrr_doctor.core import (
     _max_displayid_hfreq_khz,
     _md_safe,
     _parse_amd_vsdb,
+    _parse_hdmi_caps,
     _parse_hdmi_forum_vsdb,
     _read_gnome_vrr_enabled,
     analyze_edid,
     apply_kernel_vrr_log,
     apply_privileged_probe,
     build_overview_items,
+    build_pipeline_nodes,
     build_sanitized_report,
     carry_forward_probe,
+    format_dp_link,
+    format_dpcd_rev,
     parse_freesync_dmesg,
     patch_edid_range_flag,
 )
@@ -420,7 +424,10 @@ class TestVrrDoctorCore(unittest.TestCase):
             {"vrr_range_min": 48, "vrr_range_max": 165, "dpcd_rev": 0x12, "dpcd_max_downspread": 0xC0, "dpcd_ext_max_downspread": 0xC0},
         )
         p_ok = {i.key: i for i in build_overview_items(rep) if i.section == "probe"}
-        self.assertTrue(all(i.level == "ok" for i in p_ok.values()))
+        self.assertEqual(p_ok["probe_vrr_range"].level, "ok")
+        self.assertEqual(p_ok["probe_dpcd_base"].level, "ok")
+        self.assertEqual(p_ok["probe_dpcd_ext"].level, "ok")
+        self.assertEqual(p_ok["probe_link_mode"].level, "info")
         l_pend = {i.key: i for i in build_overview_items(rep) if i.section == "log"}
         self.assertEqual(l_pend["probe_kernel_log"].level, "pending")
         apply_kernel_vrr_log(rep, {"saw_caps_line": True, "vrr_capable": 1, "min_vfreq": 48, "max_vfreq": 165})
@@ -574,10 +581,21 @@ class TestVrrDoctorCore(unittest.TestCase):
             dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
             kde_vrr_policy=None, edid=edid, edid_path="", dp_aux_path=None, findings=[],
         )
+        # Blocked by kernel -> info N/A (not a false warning)
         items = {i.key: i for i in build_overview_items(rep, sys_info=sys_off)}
-        self.assertEqual(items["gnome_vrr"].level, "warn")
+        self.assertEqual(items["gnome_vrr"].level, "info")
+        self.assertIn("N/A", items["gnome_vrr"].summary)
         self.assertIn("gsettings set org.gnome.mutter", items["gnome_vrr"].what_it_means)
         self.assertIn("GNOME VRR experimental feature:** `disabled`", build_sanitized_report(sys_off, [rep]))
+        # Unknown kernel status says unknown (not blocked)
+        rep.vrr_capable = None
+        items_unk = {i.key: i for i in build_overview_items(rep, sys_info=sys_off)}
+        self.assertEqual(items_unk["gnome_vrr"].level, "info")
+        self.assertIn("status unknown", items_unk["gnome_vrr"].summary)
+        # Kernel allows VRR -> warns that GNOME hides toggle
+        rep.vrr_capable = 1
+        items_ok = {i.key: i for i in build_overview_items(rep, sys_info=sys_off)}
+        self.assertEqual(items_ok["gnome_vrr"].level, "warn")
 
     def test_parse_freesync_dmesg_sanitizes_and_carries_forward(self) -> None:
         raw = (
@@ -658,6 +676,129 @@ class TestVrrDoctorCore(unittest.TestCase):
         )
         self.assertFalse(carry_forward_probe(rep, diff_rep))
         self.assertIsNone(diff_rep.kernel_vrr_log)
+
+    def test_dp_hdmi_link_caps_and_pipeline_nodes(self) -> None:
+        # DP formatting
+        self.assertEqual(format_dpcd_rev(0x12), "DP 1.2")
+        self.assertEqual(format_dpcd_rev(0x14), "DP 1.4")
+        self.assertEqual(format_dpcd_rev(None), "unknown")
+        self.assertEqual(format_dp_link(4, 0x1E), "4 lanes × HBR3 (8.1 Gbps/lane)")
+        self.assertIsNone(format_dp_link(None, 0x1E))
+
+        # HDMI 2.1 FRL vs HDMI 2.0 TMDS vs HDMI 1.4
+        def _cta_hf_frl(tmds_mhz: int, frl_code: int) -> bytes:
+            blk = bytearray(128)
+            blk[0] = 2; blk[1] = 3; blk[2] = 4 + 8
+            blk[4] = (3 << 5) | 7
+            blk[5:8] = b"\xd8\x5d\xc4"
+            blk[8] = 1
+            blk[9] = tmds_mhz // 5
+            blk[11] = (frl_code & 0x0F) << 4
+            blk[0x7F] = (256 - (sum(blk[:0x7F]) % 256)) % 256
+            return bytes(blk)
+
+        def _cta_hdmi14(tmds_mhz: int) -> bytes:
+            blk = bytearray(128)
+            blk[0] = 2; blk[1] = 3; blk[2] = 4 + 8
+            blk[4] = (3 << 5) | 7
+            blk[5:8] = b"\x03\x0c\x00"
+            blk[11] = tmds_mhz // 5
+            blk[0x7F] = (256 - (sum(blk[:0x7F]) % 256)) % 256
+            return bytes(blk)
+
+        self.assertEqual(_parse_hdmi_caps(_cta_hf_frl(600, 6))[2], "HDMI 2.1 FRL (48 Gbps, 4×12G)")
+        self.assertEqual(_parse_hdmi_caps(_cta_hf_frl(600, 0))[2], "HDMI 2.0 (600 MHz TMDS)")
+        self.assertEqual(_parse_hdmi_caps(_cta_hdmi14(340))[2], "HDMI 1.4 (340 MHz TMDS)")
+        # DP 2.0/2.1 UHBR dc_link_rate values & strict type/bool/range guards
+        self.assertEqual(format_dp_link(4, 0x3E8), "4 lanes × UHBR10 (10 Gbps/lane)")
+        self.assertEqual(format_dp_link(4, 0x546), "4 lanes × UHBR13.5 (13.5 Gbps/lane)")
+        self.assertEqual(format_dp_link(4, 0x7D0), "4 lanes × UHBR20 (20 Gbps/lane)")
+        self.assertEqual(format_dp_link(1, 0x1E), "1 lane × HBR3 (8.1 Gbps/lane)")
+        self.assertIsNone(format_dp_link(True, 0x1E))
+        self.assertIsNone(format_dp_link(3, 0x1E))
+        self.assertIsNone(format_dp_link(4, 0))
+        self.assertEqual(format_dpcd_rev(True), "unknown")
+        self.assertEqual(format_dpcd_rev(-1), "unknown")
+        # Multi-CTA merge keeps label aligned with winning max FRL / TMDS
+        base_m = bytearray(_make_synthetic_edid(revision=4, continuous_freq=True, range_flags=0x01)[:128])
+        base_m[0x7E] = 2
+        base_m[0x7F] = (256 - (sum(base_m[:0x7F]) % 256)) % 256
+        multi_frl = analyze_edid(bytes(base_m) + _cta_hf_frl(600, 6) + _cta_hf_frl(600, 4))
+        self.assertEqual(multi_frl.hdmi_max_frl_rate, 6)
+        self.assertEqual(multi_frl.hdmi_spec_label, "HDMI 2.1 FRL (48 Gbps, 4×12G)")
+        multi_tmds = analyze_edid(bytes(base_m) + _cta_hf_frl(600, 0) + _cta_hf_frl(450, 0))
+        self.assertEqual(multi_tmds.hdmi_max_tmds_mhz, 600)
+        self.assertEqual(multi_tmds.hdmi_spec_label, "HDMI 2.0 (600 MHz TMDS)")
+
+        # Pipeline nodes: patchable EDID -> amber Monitor, OS -> N/A when vrr_capable != 1
+        edid_patch = analyze_edid(_make_synthetic_edid(revision=4, continuous_freq=True, range_flags=0x00))
+        rep = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["2560x1440"], vrr_capable=0, max_bpc=10,
+            colorspace="BT2020_RGB", subconnector="Native", hdr_metadata_active=True,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy="Never", edid=edid_patch, edid_path="", dp_aux_path=None, findings=[],
+        )
+        nm = {n.key: n for n in build_pipeline_nodes(rep)}
+        self.assertEqual((nm["monitor"].status, nm["monitor"].value), ("warn", "Fix Avail"))
+        self.assertEqual((nm["cable"].status, nm["cable"].source), ("na", "probe"))
+        self.assertEqual((nm["kernel"].status, nm["kernel"].value), ("error", "Blocked"))
+        self.assertEqual((nm["os"].status, nm["os"].value), ("na", "N/A"))
+        # Overview KDE row must NOT warn "Never" while vrr_capable != 1
+        om = {i.key: i for i in build_overview_items(rep)}
+        self.assertEqual(om["kde_policy"].level, "info")
+
+        # Unfixable EDID 1.3 + PCON -> red Monitor, amber PCON Cable when DPCD OK, red OSD Off when DPCD=0x80
+        edid_13 = analyze_edid(_make_synthetic_edid(revision=3, continuous_freq=False, range_flags=0x00))
+        rep.edid = edid_13
+        rep.subconnector = "HDMI"
+        apply_privileged_probe(rep, {"dpcd_rev": 0x12, "dpcd_ext_rev": 0x14, "dpcd_max_downspread": 0x80})
+        nm_pcon_off = {n.key: n for n in build_pipeline_nodes(rep)}
+        self.assertEqual((nm_pcon_off["cable"].value, nm_pcon_off["cable"].status, nm_pcon_off["cable"].source), ("OSD Off", "error", "probe"))
+        # Also validate vrr_range_min/max rejects bool/str, accepts clean ints
+        apply_privileged_probe(rep, {"vrr_range_min": True, "vrr_range_max": 165})
+        self.assertIsNone(rep.vrr_range_min)
+        apply_privileged_probe(rep, {"vrr_range_min": "48", "vrr_range_max": 165})
+        self.assertIsNone(rep.vrr_range_min)
+        apply_privileged_probe(rep, {"dpcd_rev": 0x12, "dpcd_ext_rev": 0x14, "dpcd_max_downspread": 0xC1, "dp_link_lanes": 4, "dp_link_rate_code": 0x1E})
+        nm2 = {n.key: n for n in build_pipeline_nodes(rep)}
+        self.assertEqual((nm2["monitor"].status, nm2["cable"].value, nm2["cable"].status), ("error", "PCON", "warn"))
+        sys_info = SystemInfo("Bazzite", "7.3.9", True, True, True, "wayland", "KDE", [], False, [])
+        md = build_sanitized_report(sys_info, [rep])
+        self.assertIn("DPCD rev (`0x00000`):** `0x12` (DP 1.2)", md)
+        self.assertIn("DPCD ext rev (`0x02200`):** `0x14` (DP 1.4)", md)
+        self.assertIn("Live GPU link (`link_settings`):** `4 lanes × HBR3 (8.1 Gbps/lane)`", md)
+        self.assertIn("Downstream HDMI link (past PCON):** `unknown / not exposed`", md)
+
+        # Carry-forward copies dpcd_ext_rev, dp_link_lanes, dp_link_rate_code on match only
+        cf_same = ConnectorReport(
+            card="card1", connector="card1-DP-1", short_name="DP-1", connector_id=1, driver="amdgpu",
+            enabled="enabled", modes_sample=["2560x1440"], vrr_capable=0, max_bpc=10,
+            colorspace="BT2020_RGB", subconnector="HDMI", hdr_metadata_active=True,
+            probe_executed=False, vrr_range_min=None, vrr_range_max=None, dpcd_rev=None,
+            dpcd_max_downspread=None, dpcd_ignore_msa=None, dpcd_ext_ignore_msa=None,
+            kde_vrr_policy="Automatic", edid=edid_13, edid_path="", dp_aux_path=None, findings=[],
+        )
+        self.assertTrue(carry_forward_probe(rep, cf_same))
+        self.assertEqual((cf_same.dpcd_ext_rev, cf_same.dp_link_lanes, cf_same.dp_link_rate_code), (0x14, 4, 0x1E))
+
+        # vrr_capable=1 with stale vrr_range 0-0 -> Kernel Blocked & OS N/A
+        rep.vrr_capable = 1
+        rep.vrr_range_min, rep.vrr_range_max = 0, 0
+        nm_stale = {n.key: n for n in build_pipeline_nodes(rep)}
+        self.assertEqual((nm_stale["kernel"].status, nm_stale["os"].value), ("error", "N/A"))
+        rep.vrr_range_min, rep.vrr_range_max = 48, 180
+
+        # Working setup with Deep Probe + KDE Auto -> all green!
+        rep.edid = analyze_edid(_make_synthetic_edid(revision=4, continuous_freq=True, range_flags=0x01))
+        rep.subconnector = "Native"
+        rep.vrr_capable = 1
+        rep.kde_vrr_policy = "Automatic"
+        apply_kernel_vrr_log(rep, {"saw_caps_line": True, "vrr_capable": 1})
+        nm3 = {n.key: n for n in build_pipeline_nodes(rep)}
+        self.assertTrue(all(n.status == "ok" for n in nm3.values()))
+        self.assertEqual(nm3["kernel"].source, "log")
 
     def test_root_edid_validator_rejects_symlinks_and_bad_edid(self) -> None:
         ns: dict = {}

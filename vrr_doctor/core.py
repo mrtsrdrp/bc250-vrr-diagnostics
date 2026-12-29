@@ -112,6 +112,9 @@ class EdidAnalysis:
     has_hdmi_forum_vrr: bool = False
     hf_vrr_min_hz: Optional[int] = None
     hf_vrr_max_hz: Optional[int] = None
+    hdmi_max_tmds_mhz: Optional[int] = None
+    hdmi_max_frl_rate: Optional[int] = None
+    hdmi_spec_label: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -143,6 +146,9 @@ class ConnectorReport:
     probe_cached: bool = False
     log_cached: bool = False
     kernel_vrr_log: Optional[dict[str, Any]] = None
+    dpcd_ext_rev: Optional[int] = None
+    dp_link_lanes: Optional[int] = None
+    dp_link_rate_code: Optional[int] = None
 
 
 @dataclasses.dataclass
@@ -169,6 +175,16 @@ class OverviewItem:
     summary: str
     what_it_is: str
     what_it_means: str
+
+
+@dataclasses.dataclass
+class PipelineNode:
+    key: str  # "monitor" | "cable" | "kernel" | "os"
+    title: str
+    value: str
+    status: str  # "ok" | "warn" | "error" | "na"
+    source: str  # "auto" | "probe" | "log"
+    tooltip: str
 
 
 def _read_text(path: Path) -> str:
@@ -251,6 +267,118 @@ def _parse_hdmi_forum_vsdb(block: bytes) -> tuple[bool, Optional[int], Optional[
                 return True, vrr_min, (vrr_max if vrr_max > 0 else None)
         i += 1 + length
     return False, None, None
+
+
+_HDMI_FRL_LABELS = {
+    1: "9 Gbps, 3×3G",
+    2: "18 Gbps, 3×6G",
+    3: "24 Gbps, 4×6G",
+    4: "32 Gbps, 4×8G",
+    5: "40 Gbps, 4×10G",
+    6: "48 Gbps, 4×12G",
+}
+
+_DPCD_REV_LABELS = {
+    0x10: "DP 1.0",
+    0x11: "DP 1.1",
+    0x12: "DP 1.2",
+    0x13: "DP 1.3",
+    0x14: "DP 1.4",
+    0x20: "DP 2.0",
+    0x21: "DP 2.1",
+}
+
+# Values emitted by Linux amdgpu_dm_debugfs.c dp_link_settings_read (enum dc_link_rate).
+# DP 1.x uses DPCD BW codes (0x06..0x1E); DP 2.0/2.1 UHBR uses 10 Mbps decimal-scaled units.
+_DP_LINK_RATE_LABELS = {
+    0x06: "RBR (1.62 Gbps/lane)",
+    0x0A: "HBR (2.7 Gbps/lane)",
+    0x14: "HBR2 (5.4 Gbps/lane)",
+    0x1E: "HBR3 (8.1 Gbps/lane)",
+    0x3E8: "UHBR10 (10 Gbps/lane)",
+    0x546: "UHBR13.5 (13.5 Gbps/lane)",
+    0x7D0: "UHBR20 (20 Gbps/lane)",
+}
+
+
+def format_dpcd_rev(rev: Optional[int]) -> str:
+    if rev is None or isinstance(rev, bool) or not isinstance(rev, int) or not (0 <= rev <= 0xFF):
+        return "unknown"
+    return _DPCD_REV_LABELS.get(rev, f"0x{rev:02x}")
+
+
+def format_dp_link(lanes: Optional[int], rate_code: Optional[int]) -> Optional[str]:
+    if (
+        isinstance(lanes, bool)
+        or not isinstance(lanes, int)
+        or isinstance(rate_code, bool)
+        or not isinstance(rate_code, int)
+        or lanes not in (1, 2, 4)
+        or not (1 <= rate_code <= 0xFFFF)
+    ):
+        return None
+    rate_str = _DP_LINK_RATE_LABELS.get(rate_code, f"0x{rate_code:02x}")
+    unit = "lane" if lanes == 1 else "lanes"
+    return f"{lanes} {unit} × {rate_str}"
+
+
+def _format_hdmi_spec_label(
+    max_tmds_mhz: Optional[int],
+    max_frl: Optional[int],
+    saw_hdmi_vsdb: bool,
+) -> Optional[str]:
+    if max_frl is not None and max_frl > 0:
+        if max_frl in _HDMI_FRL_LABELS:
+            return f"HDMI 2.1 FRL ({_HDMI_FRL_LABELS[max_frl]})"
+        return f"HDMI 2.1+ FRL (code {max_frl})"
+    if max_tmds_mhz is not None:
+        if max_tmds_mhz >= 341:
+            return f"HDMI 2.0 ({max_tmds_mhz} MHz TMDS)"
+        return f"HDMI 1.4 ({max_tmds_mhz} MHz TMDS)"
+    if saw_hdmi_vsdb:
+        return "HDMI (TMDS limit unspecified)"
+    return None
+
+
+def _parse_hdmi_caps(block: bytes) -> tuple[Optional[int], Optional[int], Optional[str]]:
+    """Parse advertised HDMI TMDS / FRL capability from CTA-861 VSDBs (advertised only, not live)."""
+    if len(block) < 128 or block[0] != 0x02:
+        return None, None, None
+    dtd_start = block[2]
+    if dtd_start < 4 or dtd_start > 127:
+        return None, None, None
+    max_tmds_mhz: Optional[int] = None
+    max_frl: Optional[int] = None
+    saw_hdmi_vsdb = False
+    i = 4
+    while i < dtd_start:
+        header = block[i]
+        tag = (header >> 5) & 0x07
+        length = header & 0x1F
+        if i + 1 + length > dtd_start:
+            break
+        payload = block[i + 1 : i + 1 + length]
+        if tag == 3 and len(payload) >= 5:
+            # HDMI 1.4 VSDB OUI 00-0C-03 (little-endian: 03 0c 00)
+            if payload[0] == 0x03 and payload[1] == 0x0C and payload[2] == 0x00:
+                saw_hdmi_vsdb = True
+                if len(payload) >= 7 and payload[6] > 0:
+                    mhz = payload[6] * 5
+                    if max_tmds_mhz is None or mhz > max_tmds_mhz:
+                        max_tmds_mhz = mhz
+            # HDMI Forum VSDB OUI C4-5D-D8 (little-endian: d8 5d c4)
+            elif payload[0] == 0xD8 and payload[1] == 0x5D and payload[2] == 0xC4:
+                saw_hdmi_vsdb = True
+                if payload[4] > 0:
+                    mhz = payload[4] * 5
+                    if max_tmds_mhz is None or mhz > max_tmds_mhz:
+                        max_tmds_mhz = mhz
+                if len(payload) >= 7:
+                    frl = (payload[6] >> 4) & 0x0F
+                    if frl > 0 and (max_frl is None or frl > max_frl):
+                        max_frl = frl
+        i += 1 + length
+    return max_tmds_mhz, max_frl, _format_hdmi_spec_label(max_tmds_mhz, max_frl, saw_hdmi_vsdb)
 
 
 def parse_freesync_dmesg(raw_text: str) -> dict[str, Any]:
@@ -419,6 +547,9 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
 
     has_vsdb, vsdb_min, vsdb_max, vsdb_caps = False, None, None, None
     has_hf_vrr, hf_min, hf_max = False, None, None
+    hdmi_tmds: Optional[int] = None
+    hdmi_frl: Optional[int] = None
+    saw_hdmi_vsdb = False
     extension_blocks: list[str] = []
     ext_count = data[0x7E]
     for blk in range(1, min(ext_count + 1, blocks)):
@@ -432,12 +563,20 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
             hf_found, h_mn, h_mx = _parse_hdmi_forum_vsdb(ext)
             if hf_found and not has_hf_vrr:
                 has_hf_vrr, hf_min, hf_max = hf_found, h_mn, h_mx
+            tmds, frl, hlbl = _parse_hdmi_caps(ext)
+            if hlbl is not None:
+                saw_hdmi_vsdb = True
+            if tmds is not None and (hdmi_tmds is None or tmds > hdmi_tmds):
+                hdmi_tmds = tmds
+            if frl is not None and (hdmi_frl is None or frl > hdmi_frl):
+                hdmi_frl = frl
         elif tag == 0x70:
             ver_maj = (ext[1] >> 4) & 0x0F
             ver_min = ext[1] & 0x0F
             extension_blocks.append(f"DisplayID v{ver_maj}.{ver_min}")
         else:
             extension_blocks.append(f"0x{tag:02x}")
+    hdmi_label = _format_hdmi_spec_label(hdmi_tmds, hdmi_frl, saw_hdmi_vsdb)
 
     has_did_vrr = _has_displayid_vrr(data)
     max_mode_hfreq = _max_displayid_hfreq_khz(data)
@@ -489,6 +628,9 @@ def analyze_edid(data: bytes) -> EdidAnalysis:
         has_hdmi_forum_vrr=has_hf_vrr,
         hf_vrr_min_hz=hf_min,
         hf_vrr_max_hz=hf_max,
+        hdmi_max_tmds_mhz=hdmi_tmds,
+        hdmi_max_frl_rate=hdmi_frl,
+        hdmi_spec_label=hdmi_label,
     )
 
 
@@ -1099,11 +1241,18 @@ def build_overview_items(
 
     if rep.kde_vrr_policy:
         pol = _md_safe(rep.kde_vrr_policy)
-        if rep.kde_vrr_policy == "Never":
+        if rep.vrr_capable != 1:
+            kp_level = "info"
+            kp_sum = "N/A (hidden until Kernel unlocks VRR)"
+            kp_means = (
+                f"Stored KDE setting is '{pol}', but KDE hides the Adaptive Sync option until "
+                "the kernel reports vrr_capable=1 — so this is not the current blocker."
+            )
+        elif rep.kde_vrr_policy == "Never":
             kp_level, kp_sum = "warn", "Never (turned off in KDE)"
             kp_means = (
-                "Even once the kernel reports vrr_capable=1, KDE won't activate FreeSync while this is set to 'Never'. "
-                "Open Display Settings → Adaptive Sync and pick Automatic or Always."
+                "The kernel allows VRR, so you can enable it now in KDE Display Settings → Adaptive Sync "
+                "(pick Automatic or Always)."
             )
         else:
             kp_level, kp_sum = "ok", pol
@@ -1124,16 +1273,30 @@ def build_overview_items(
         )
 
     if sys_info is not None and sys_info.gnome_vrr_enabled is not None:
-        if sys_info.gnome_vrr_enabled:
+        if rep.vrr_capable != 1:
+            reason_txt = "VRR status unknown" if rep.vrr_capable is None else "VRR blocked by Kernel"
+            state_txt = "enabled" if sys_info.gnome_vrr_enabled else "disabled"
+            gp_level = "info"
+            gp_sum = f"N/A ({state_txt}; {reason_txt})"
+            gp_means = (
+                "GNOME hides VRR until both the kernel reports vrr_capable=1 AND the experimental flag is enabled. "
+                + (
+                    "The flag is already on — it will take effect once the kernel unlocks VRR."
+                    if sys_info.gnome_vrr_enabled
+                    else "Once the kernel blocker is resolved, run:\n"
+                    "gsettings set org.gnome.mutter experimental-features \"['variable-refresh-rate']\""
+                )
+            )
+        elif sys_info.gnome_vrr_enabled:
             gp_level, gp_sum = "ok", "Enabled (variable-refresh-rate)"
             gp_means = (
                 "GNOME Mutter's experimental variable-refresh-rate feature is enabled, "
-                "so the VRR toggle will appear in Settings → Displays once vrr_capable=1."
+                "and the VRR toggle is available in Settings → Displays."
             )
         else:
             gp_level, gp_sum = "warn", "Disabled (GNOME hides VRR toggle)"
             gp_means = (
-                "Even once the kernel reports vrr_capable=1, GNOME hides Variable Refresh Rate until "
+                "The kernel allows VRR, but GNOME hides Variable Refresh Rate until "
                 "you enable its experimental feature. To turn it on manually, run:\n"
                 "gsettings set org.gnome.mutter experimental-features \"['variable-refresh-rate']\""
             )
@@ -1231,7 +1394,7 @@ def build_overview_items(
             )
         )
 
-        rev_txt = f" (DPCD rev 0x{rep.dpcd_rev:02x})" if rep.dpcd_rev is not None else ""
+        rev_txt = f" ({format_dpcd_rev(rep.dpcd_rev)}, 0x{rep.dpcd_rev:02x})" if rep.dpcd_rev is not None else ""
         if rep.dpcd_ignore_msa is True and rep.dpcd_max_downspread is not None:
             db_level, db_sum = "ok", f"0x{rep.dpcd_max_downspread:02x} — ON{rev_txt}"
             db_means = (
@@ -1313,6 +1476,50 @@ def build_overview_items(
             )
         )
 
+        # Link Mode & Capability: strictly separate advertised vs live GPU link vs downstream PCON
+        adv_parts: list[str] = []
+        if rep.dpcd_rev is not None:
+            adv_parts.append(f"DP {format_dpcd_rev(rep.dpcd_rev).removeprefix('DP ')}")
+        if rep.dpcd_ext_rev is not None:
+            adv_parts.append(f"Ext {format_dpcd_rev(rep.dpcd_ext_rev).removeprefix('DP ')}")
+        if rep.edid and rep.edid.hdmi_spec_label:
+            adv_parts.append(rep.edid.hdmi_spec_label)
+        live_str = format_dp_link(rep.dp_link_lanes, rep.dp_link_rate_code)
+        is_pcon_link = rep.subconnector == "HDMI" and is_dp
+        sum_parts: list[str] = []
+        if adv_parts:
+            sum_parts.append("Adv: " + ", ".join(adv_parts))
+        if live_str:
+            sum_parts.append(f"Live: {live_str}")
+        if is_pcon_link:
+            sum_parts.append("Downstream HDMI: unknown")
+        if sum_parts:
+            lm_means = (
+                "Monitor/TV advertised capability (from EDID / DPCD) is shown separately from the "
+                "actual live GPU link (from debugfs link_settings)."
+                + (
+                    " Past a DP-to-HDMI adapter (PCON), the actual downstream HDMI link rate is not "
+                    "exposed by Linux — so the TV's EDID maximum is never shown as a live HDMI rate."
+                    if is_pcon_link
+                    else ""
+                )
+                + cached_suffix
+            )
+            items.append(
+                OverviewItem(
+                    key="probe_link_mode",
+                    section="probe",
+                    level="info",
+                    label="Link Mode & Speed",
+                    summary=" | ".join(sum_parts),
+                    what_it_is=(
+                        "Shows DisplayPort / HDMI capability separately from the actual live link speed "
+                        "negotiated between your GPU and display/adapter."
+                    ),
+                    what_it_means=lm_means,
+                )
+            )
+
     if rep.kernel_vrr_log is None:
         items.append(
             OverviewItem(
@@ -1355,6 +1562,109 @@ def build_overview_items(
         )
 
     return items
+
+
+def build_pipeline_nodes(
+    rep: ConnectorReport, sys_info: Optional[SystemInfo] = None
+) -> list[PipelineNode]:
+    """Build the 4-node Hero pipeline chain: Monitor -> Cable -> Kernel -> OS."""
+    is_dp = rep.short_name.startswith("DP-")
+    is_pcon = rep.subconnector == "HDMI" and is_dp
+
+    # 1. Monitor (EDID): Green=OK, Amber=Fix Avail (patchable 0x00), Red=Unfixable issue
+    if rep.edid is None:
+        mon_val, mon_st, mon_tip = "No EDID", "error", "Could not read monitor EDID."
+    elif rep.edid.patchable_range_flag:
+        mon_val, mon_st = "Fix Avail", "warn"
+        mon_tip = "EDID 1.4 uses Default GTF (0x00); safe 2-byte fix is available."
+    elif (
+        rep.edid.checksums_ok
+        and rep.edid.revision >= 4
+        and rep.edid.continuous_freq
+        and rep.edid.range_desc is not None
+        and rep.edid.range_desc.flags == EDID_FLAG_RANGE_LIMITS_ONLY
+    ):
+        mon_val, mon_st = "OK", "ok"
+        mon_tip = f"EDID 1.{rep.edid.revision} valid: {rep.edid.range_desc.min_vfreq}–{rep.edid.range_desc.max_vfreq} Hz (0x01)."
+    else:
+        mon_val, mon_st = "Issue", "error"
+        mon_tip = rep.edid.patch_reason
+
+    # 2. Cable (Connection + DPCD)
+    if is_pcon and rep.probe_executed and rep.dpcd_ignore_msa is False:
+        cab_val, cab_st, cab_src = "OSD Off", "error", "probe"
+        cab_tip = (
+            "Active DP-to-HDMI adapter (PCON) AND DPCD 0x00007 reports Adaptive-Sync OFF. "
+            "Enable FreeSync/VRR on the TV/monitor and check adapter firmware."
+        )
+    elif is_pcon:
+        cab_val, cab_st, cab_src = "PCON", "warn", "auto"
+        cab_tip = (
+            "Active DP-to-HDMI adapter (PCON). Even if DPCD reports OK, downstream HDMI VRR "
+            "depends on adapter firmware and kernel PCON support."
+        )
+    elif not is_dp:
+        cab_val, cab_st, cab_src = "N/A", "na", "auto"
+        cab_tip = "Non-DisplayPort connection (DPCD check applies only to DisplayPort)."
+    elif not rep.probe_executed:
+        cab_val, cab_st, cab_src = "Unchecked", "na", "probe"
+        cab_tip = "Run Deep Probe (DPCD) to check whether the monitor allows FreeSync over the cable."
+    elif rep.dpcd_ignore_msa is True:
+        cab_val, cab_st, cab_src = "OK", "ok", "probe"
+        cab_tip = "DisplayPort DPCD 0x00007 confirms Adaptive-Sync is ON."
+    elif rep.dpcd_ignore_msa is False:
+        cab_val, cab_st, cab_src = "OSD Off", "error", "probe"
+        cab_tip = "DisplayPort DPCD 0x00007 reports Adaptive-Sync OFF. Turn FreeSync ON in monitor OSD."
+    else:
+        cab_val, cab_st, cab_src = "?", "na", "probe"
+        cab_tip = "Could not read DisplayPort DPCD AUX device."
+
+    # 3. Kernel (DRM vrr_capable + vrr_range + VRR Log source link)
+    k_src = "log" if (rep.kernel_vrr_log is not None and rep.kernel_vrr_log.get("replug_detected") is not False) else "auto"
+    range_bad = (
+        rep.vrr_range_min is not None
+        and rep.vrr_range_max is not None
+        and rep.vrr_range_max <= rep.vrr_range_min
+    )
+    if rep.vrr_capable == 1 and not range_bad:
+        ker_val, ker_st = "OK", "ok"
+        ker_tip = "Kernel DRM reports vrr_capable=1 (VRR unlocked)."
+    elif rep.vrr_capable == 0 or range_bad:
+        ker_val, ker_st = "Blocked", "error"
+        ker_tip = "Kernel reports VRR blocked (vrr_capable=0 or vrr_range 0–0 Hz)."
+    else:
+        ker_val, ker_st = "?", "na"
+        ker_tip = "Could not read DRM vrr_capable property."
+
+    # 4. OS (KDE / GNOME) — MUST show N/A when kernel blocks VRR (toggle is hidden in OS!)
+    if rep.vrr_capable != 1 or range_bad:
+        os_val, os_st = "N/A", "na"
+        os_tip = "OS VRR toggle is hidden until the kernel reports vrr_capable=1."
+    elif rep.kde_vrr_policy == "Automatic":
+        os_val, os_st = "Auto", "ok"
+        os_tip = "KDE Adaptive Sync is set to Automatic."
+    elif rep.kde_vrr_policy == "Always":
+        os_val, os_st = "Always", "ok"
+        os_tip = "KDE Adaptive Sync is set to Always."
+    elif rep.kde_vrr_policy == "Never":
+        os_val, os_st = "Off", "warn"
+        os_tip = "Kernel allows VRR — switch KDE Adaptive Sync from Never to Automatic/Always."
+    elif sys_info is not None and sys_info.gnome_vrr_enabled is True:
+        os_val, os_st = "Flag On", "ok"
+        os_tip = "GNOME experimental variable-refresh-rate flag is enabled."
+    elif sys_info is not None and sys_info.gnome_vrr_enabled is False:
+        os_val, os_st = "Flag Off", "warn"
+        os_tip = "Kernel allows VRR — enable GNOME experimental variable-refresh-rate flag."
+    else:
+        os_val, os_st = "?", "na"
+        os_tip = "Desktop VRR setting could not be read automatically."
+
+    return [
+        PipelineNode("monitor", "Monitor", mon_val, mon_st, "auto", mon_tip),
+        PipelineNode("cable", "Cable", cab_val, cab_st, cab_src, cab_tip),
+        PipelineNode("kernel", "Kernel", ker_val, ker_st, k_src, ker_tip),
+        PipelineNode("os", "OS", os_val, os_st, "auto", os_tip),
+    ]
 
 
 def scan_connectors() -> list[ConnectorReport]:
@@ -1443,14 +1753,24 @@ def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> 
     rep.vrr_range_min = None
     rep.vrr_range_max = None
     rep.dpcd_rev = None
+    rep.dpcd_ext_rev = None
     rep.dpcd_max_downspread = None
     rep.dpcd_ignore_msa = None
     rep.dpcd_ext_ignore_msa = None
-    if "vrr_range_min" in probe_json and "vrr_range_max" in probe_json:
-        rep.vrr_range_min = probe_json["vrr_range_min"]
-        rep.vrr_range_max = probe_json["vrr_range_max"]
+    rep.dp_link_lanes = None
+    rep.dp_link_rate_code = None
+    rmin = probe_json.get("vrr_range_min")
+    rmax = probe_json.get("vrr_range_max")
+    if (
+        isinstance(rmin, int) and not isinstance(rmin, bool) and 0 <= rmin <= 100000
+        and isinstance(rmax, int) and not isinstance(rmax, bool) and 0 <= rmax <= 100000
+    ):
+        rep.vrr_range_min = rmin
+        rep.vrr_range_max = rmax
     if "dpcd_rev" in probe_json and _is_byte(probe_json["dpcd_rev"]):
         rep.dpcd_rev = probe_json["dpcd_rev"]
+    if "dpcd_ext_rev" in probe_json and _is_byte(probe_json["dpcd_ext_rev"]):
+        rep.dpcd_ext_rev = probe_json["dpcd_ext_rev"]
     if "dpcd_max_downspread" in probe_json and _is_byte(probe_json["dpcd_max_downspread"]):
         val = probe_json["dpcd_max_downspread"]
         rep.dpcd_max_downspread = val
@@ -1458,6 +1778,14 @@ def apply_privileged_probe(rep: ConnectorReport, probe_json: dict[str, Any]) -> 
     if "dpcd_ext_max_downspread" in probe_json and _is_byte(probe_json["dpcd_ext_max_downspread"]):
         val = probe_json["dpcd_ext_max_downspread"]
         rep.dpcd_ext_ignore_msa = bool(val & 0x40)
+    lanes = probe_json.get("dp_link_lanes")
+    rate = probe_json.get("dp_link_rate_code")
+    if (
+        isinstance(lanes, int) and not isinstance(lanes, bool) and lanes in (1, 2, 4)
+        and isinstance(rate, int) and not isinstance(rate, bool) and 1 <= rate <= 0xFFFF
+    ):
+        rep.dp_link_lanes = lanes
+        rep.dp_link_rate_code = rate
     rep.findings = _build_findings(rep)
 
 
@@ -1508,9 +1836,12 @@ def carry_forward_probe(old: ConnectorReport, new: ConnectorReport) -> bool:
         new.vrr_range_min = old.vrr_range_min
         new.vrr_range_max = old.vrr_range_max
         new.dpcd_rev = old.dpcd_rev
+        new.dpcd_ext_rev = old.dpcd_ext_rev
         new.dpcd_max_downspread = old.dpcd_max_downspread
         new.dpcd_ignore_msa = old.dpcd_ignore_msa
         new.dpcd_ext_ignore_msa = old.dpcd_ext_ignore_msa
+        new.dp_link_lanes = old.dp_link_lanes
+        new.dp_link_rate_code = old.dp_link_rate_code
     if old.kernel_vrr_log is not None:
         new.kernel_vrr_log = dict(old.kernel_vrr_log)
         new.log_cached = True
@@ -1571,7 +1902,14 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
             else:
                 lines.append("- **Debugfs `vrr_range`:** `unavailable`")
             if rep.dpcd_rev is not None:
-                lines.append(f"- **DPCD rev (`0x00000`):** `0x{rep.dpcd_rev:02x}`")
+                lines.append(f"- **DPCD rev (`0x00000`):** `0x{rep.dpcd_rev:02x}` ({format_dpcd_rev(rep.dpcd_rev)})")
+            if rep.dpcd_ext_rev is not None:
+                lines.append(f"- **DPCD ext rev (`0x02200`):** `0x{rep.dpcd_ext_rev:02x}` ({format_dpcd_rev(rep.dpcd_ext_rev)})")
+            live_link = format_dp_link(rep.dp_link_lanes, rep.dp_link_rate_code)
+            if live_link:
+                lines.append(f"- **Live GPU link (`link_settings`):** `{live_link}`")
+            if rep.subconnector == "HDMI" and rep.short_name.startswith("DP-"):
+                lines.append("- **Downstream HDMI link (past PCON):** `unknown / not exposed`")
             if rep.dpcd_max_downspread is not None:
                 lines.append(
                     f"- **DPCD `0x00007`:** `0x{rep.dpcd_max_downspread:02x}` "
@@ -1613,6 +1951,8 @@ def build_sanitized_report(sys_info: SystemInfo, connectors: list[ConnectorRepor
                 f"- **AMD VSDB:** `{e.has_amd_vsdb}` | **HDMI Forum VRR (HF-VSDB):** `{hf_str}` | "
                 f"**DisplayID VRR (0x25):** `{e.has_displayid_vrr_block}`"
             )
+            if e.hdmi_spec_label:
+                lines.append(f"- **Advertised HDMI cap (EDID):** `{_md_safe(e.hdmi_spec_label)}`")
             lines.append(f"- **Auto-patchable (`range->flags`):** `{e.patchable_range_flag}`")
 
         lines.append("- **Findings:**")

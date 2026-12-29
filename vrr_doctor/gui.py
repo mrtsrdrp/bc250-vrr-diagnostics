@@ -44,10 +44,12 @@ from .actions import (
 from .core import (
     ConnectorReport,
     OverviewItem,
+    PipelineNode,
     SystemInfo,
     apply_kernel_vrr_log,
     apply_privileged_probe,
     build_overview_items,
+    build_pipeline_nodes,
     build_sanitized_report,
     carry_forward_probe,
     patch_edid_range_flag,
@@ -82,6 +84,20 @@ _DIALOG_BADGE = {
     "question": ("#f59e0b", "?", "rgba(245, 158, 11, 0.14)"),
     "warning": ("#f59e0b", "!", "rgba(245, 158, 11, 0.14)"),
     "error": ("#ef4444", "×", "rgba(239, 68, 68, 0.14)"),
+}
+
+# Consistent check-source accents linking toolbar buttons -> section headers -> Hero pipeline chips
+_SOURCE_COLOR = {
+    "auto": "#14b8a6",   # teal: Automatic / read-only on launch (no password)
+    "probe": "#38bdf8",  # sky: Deep Probe (root read-only)
+    "log": "#a78bfa",    # violet: Live VRR Log (replug capture)
+}
+
+_NODE_STATUS_STYLE = {
+    "ok": ("#22c55e", "rgba(34, 197, 94, 0.14)"),
+    "warn": ("#f59e0b", "rgba(245, 158, 11, 0.14)"),
+    "error": ("#ef4444", "rgba(239, 68, 68, 0.14)"),
+    "na": ("#94a3b8", "rgba(148, 163, 184, 0.12)"),
 }
 
 _STYLESHEET = """
@@ -141,6 +157,20 @@ QPushButton#SecondaryBtn:hover {
 QPushButton#SecondaryBtn:disabled {
     color: rgba(148, 163, 184, 0.45);
     border-color: rgba(148, 163, 184, 0.18);
+}
+QPushButton#SecondaryBtn[source="auto"] {
+    border-left: 3px solid #14b8a6;
+}
+QPushButton#SecondaryBtn[source="probe"] {
+    border-left: 3px solid #38bdf8;
+}
+QPushButton#SecondaryBtn[source="log"] {
+    border-left: 3px solid #a78bfa;
+}
+QPushButton#SecondaryBtn[source="auto"]:disabled,
+QPushButton#SecondaryBtn[source="probe"]:disabled,
+QPushButton#SecondaryBtn[source="log"]:disabled {
+    border-left-color: rgba(148, 163, 184, 0.25);
 }
 QPushButton#InfoBtn {
     min-width: 20px;
@@ -281,10 +311,24 @@ _INFO_TEXTS = {
         "Copy Report",
         "Copies a clean, privacy-safe summary of your setup so you can paste it into a GitHub issue "
         "or Reddit comment (whether asking for help or confirming a monitor works).\n\n"
-        "If you haven't run Deep Probe or VRR Log yet, you'll be asked if you want to run them "
-        "first so your report is complete.\n\n"
+        "If Deep Probe or VRR Log is missing or cached from an earlier run, you'll be asked if you "
+        "want to run/refresh it first so your report is accurate.\n\n"
         "Never includes serial numbers, usernames, hostnames, home paths, display UUIDs, PCI slots, "
         "raw cmdline values, or raw EDID dumps.",
+    ),
+    "pipeline": (
+        "VRR Status Chain",
+        "Shows every link from your monitor to your desktop left-to-right:\n"
+        "• Monitor (EDID): Green = OK (0x01) · Amber = Fix Avail (patchable 0x00) · Red = unfixable issue\n"
+        "• Cable (DPCD): Green = OK · Red = OSD Off · Amber = PCON (active DP-to-HDMI adapter; even when "
+        "DPCD says OK, downstream HDMI VRR depends on adapter firmware & kernel PCON support) · Gray = Unchecked / N/A\n"
+        "• Kernel (DRM): Green = vrr_capable=1 · Red = Blocked · Gray = unknown\n"
+        "• OS (KDE / GNOME): Gray = N/A while Kernel blocks VRR (toggle is hidden until vrr_capable=1) · "
+        "Green = enabled · Amber = turned off in OS\n\n"
+        "Left-edge accent color shows WHICH button checks each layer:\n"
+        "• Teal = Automatic read-only (Rescan)\n"
+        "• Sky blue = Deep Probe (DPCD)\n"
+        "• Violet = Live VRR Log (cable replug)",
     ),
     "feedback": (
         "Share Report",
@@ -592,11 +636,16 @@ def _make_section_header(
     pill_text: str = "",
     pill_color: str = "#94a3b8",
     action_widget: Optional[QWidget] = None,
+    source: str = "auto",
 ) -> QWidget:
     row = QWidget()
     lay = QHBoxLayout(row)
     lay.setContentsMargins(2, 4, 2, 1)
-    lay.setSpacing(8)
+    lay.setSpacing(6)
+    dot = QLabel("●")
+    dot.setTextFormat(Qt.TextFormat.PlainText)
+    dot.setStyleSheet(f"color: {_SOURCE_COLOR.get(source, '#14b8a6')}; font-size: 9px;")
+    lay.addWidget(dot)
     lbl = QLabel(title.upper())
     lbl.setTextFormat(Qt.TextFormat.PlainText)
     lbl.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #94a3b8;")
@@ -613,6 +662,31 @@ def _make_section_header(
         )
         lay.addWidget(pill)
     return row
+
+
+def _make_pipeline_chip(node: PipelineNode) -> QFrame:
+    fg, bg = _NODE_STATUS_STYLE.get(node.status, _NODE_STATUS_STYLE["na"])
+    src_color = _SOURCE_COLOR.get(node.source, "#14b8a6")
+    chip = QFrame()
+    chip.setAccessibleName(f"{node.title}: {node.value}")
+    chip.setAccessibleDescription(node.tooltip)
+    chip.setToolTip(html.escape(f"{node.title}: {node.value}\n{node.tooltip}", quote=True).replace("\n", "<br>"))
+    chip.setStyleSheet(
+        f"QFrame {{ background-color: {bg}; border: 1px solid {fg}; "
+        f"border-left: 3px solid {src_color}; border-radius: 6px; }}"
+    )
+    lay = QHBoxLayout(chip)
+    lay.setContentsMargins(7, 3, 7, 3)
+    lay.setSpacing(4)
+    lbl_t = QLabel(f"{node.title}:")
+    lbl_t.setTextFormat(Qt.TextFormat.PlainText)
+    lbl_t.setStyleSheet("border: none; background: transparent; font-size: 10px; font-weight: 600; color: #94a3b8;")
+    lbl_v = QLabel(node.value)
+    lbl_v.setTextFormat(Qt.TextFormat.PlainText)
+    lbl_v.setStyleSheet(f"border: none; background: transparent; font-size: 11px; font-weight: 700; color: {fg};")
+    lay.addWidget(lbl_t)
+    lay.addWidget(lbl_v)
+    return chip
 
 
 def _make_overview_row(parent: QWidget, item: OverviewItem) -> QFrame:
@@ -762,29 +836,31 @@ class VrrDoctorWindow(QMainWindow):
             icon_lbl.setPixmap(self.app_icon.pixmap(QSize(34, 34)))
         hero_lay.addWidget(icon_lbl)
 
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(0)
         title_lbl = QLabel(APP_DISPLAY_NAME)
         title_lbl.setTextFormat(Qt.TextFormat.PlainText)
         title_lbl.setStyleSheet("font-size: 16px; font-weight: 700;")
-        hero_lay.addWidget(title_lbl)
-
-        sep_lbl = QLabel("·")
-        sep_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        sep_lbl.setStyleSheet("font-size: 14px; color: #64748b; font-weight: 700;")
-        hero_lay.addWidget(sep_lbl)
-
         subtitle_lbl = QLabel("Read-only FreeSync / VRR inspector & safe 2-byte EDID patcher")
         subtitle_lbl.setTextFormat(Qt.TextFormat.PlainText)
         subtitle_lbl.setWordWrap(True)
-        subtitle_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
-        hero_lay.addWidget(subtitle_lbl, 1)
+        subtitle_lbl.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(subtitle_lbl)
+        hero_lay.addLayout(title_col, 1)
 
-        self.status_pill = QLabel("SCANNING")
-        self.status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_pill.setMinimumWidth(116)
-        hero_lay.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        chain_wrap = QHBoxLayout()
+        chain_wrap.setSpacing(5)
+        self.pipeline_lay = QHBoxLayout()
+        self.pipeline_lay.setContentsMargins(0, 0, 0, 0)
+        self.pipeline_lay.setSpacing(4)
+        chain_wrap.addLayout(self.pipeline_lay)
+        chain_wrap.addWidget(_make_info_btn(self, "pipeline"))
+        hero_lay.addLayout(chain_wrap)
         main_lay.addWidget(hero)
 
-        # --- Display selector & probe toolbar ---
+        # --- Display selector & probe toolbar (color-coded left accent matches pipeline & sections) ---
         toolbar = QHBoxLayout()
         toolbar.setSpacing(10)
         lbl_disp = QLabel("Display:")
@@ -796,16 +872,19 @@ class VrrDoctorWindow(QMainWindow):
 
         self.btn_refresh = QPushButton("Rescan")
         self.btn_refresh.setObjectName("SecondaryBtn")
+        self.btn_refresh.setProperty("source", "auto")
         self.btn_refresh.clicked.connect(lambda: self.refresh())
         toolbar.addWidget(_with_info(self.btn_refresh, self, "rescan"))
 
         self.btn_probe = QPushButton("Deep Probe (DPCD)")
         self.btn_probe.setObjectName("SecondaryBtn")
+        self.btn_probe.setProperty("source", "probe")
         self.btn_probe.clicked.connect(self.deep_probe)
         toolbar.addWidget(_with_info(self.btn_probe, self, "probe"))
 
         self.btn_klog = QPushButton("VRR Log")
         self.btn_klog.setObjectName("SecondaryBtn")
+        self.btn_klog.setProperty("source", "log")
         self.btn_klog.clicked.connect(self.capture_vrr_log)
         toolbar.addWidget(_with_info(self.btn_klog, self, "klog"))
 
@@ -1135,11 +1214,25 @@ class VrrDoctorWindow(QMainWindow):
                 w.deleteLater()
 
     def _set_pill(self, text: str, color: str, bg: str) -> None:
-        self.status_pill.setText(text)
-        self.status_pill.setStyleSheet(
+        self._clear_layout(self.pipeline_lay)
+        lbl = QLabel(text)
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setStyleSheet(
             f"color: {color}; background-color: {bg}; border: 1px solid {color}; "
-            "border-radius: 13px; padding: 5px 12px; font-size: 11px; font-weight: 700;"
+            "border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
         )
+        self.pipeline_lay.addWidget(lbl)
+
+    def _set_pipeline(self, nodes: list[PipelineNode]) -> None:
+        self._clear_layout(self.pipeline_lay)
+        for idx, node in enumerate(nodes):
+            if idx > 0:
+                arrow = QLabel("›")
+                arrow.setTextFormat(Qt.TextFormat.PlainText)
+                arrow.setStyleSheet("color: #64748b; font-size: 13px; font-weight: 700;")
+                self.pipeline_lay.addWidget(arrow)
+            self.pipeline_lay.addWidget(_make_pipeline_chip(node))
 
     def _current_connector(self) -> Optional[ConnectorReport]:
         idx = self.conn_combo.currentIndex()
@@ -1217,14 +1310,13 @@ class VrrDoctorWindow(QMainWindow):
         patchable = bool(rep.edid and rep.edid.patchable_range_flag)
         self._apply_enabled_state()
 
+        self._set_pipeline(build_pipeline_nodes(rep, sys_info=self.sys_info))
+
         if rep.vrr_capable == 1:
-            self._set_pill("VRR CAPABLE", "#22c55e", "rgba(34, 197, 94, 0.16)")
             self.help_banner.setVisible(False)
         elif patchable:
-            self._set_pill("FIX AVAILABLE", "#f59e0b", "rgba(245, 158, 11, 0.16)")
             self.help_banner.setVisible(False)
         else:
-            self._set_pill("CHECK NEEDED", "#ef4444", "rgba(239, 68, 68, 0.16)")
             if rep.dpcd_ignore_msa is False and rep.dpcd_max_downspread is not None:
                 range_ok = (
                     rep.vrr_range_min is not None
@@ -1291,7 +1383,7 @@ class VrrDoctorWindow(QMainWindow):
         probe_items = [it for it in overview_items if it.section == "probe"]
         log_items = [it for it in overview_items if it.section == "log"]
 
-        self.findings_lay.addWidget(_make_section_header("Automatic Checks · Read-Only (no password)"))
+        self.findings_lay.addWidget(_make_section_header("Automatic Checks · Read-Only (no password)", source="auto"))
         for item in basic_items:
             self.findings_lay.addWidget(_make_overview_row(self, item))
 
@@ -1306,6 +1398,7 @@ class VrrDoctorWindow(QMainWindow):
                 "Deep Probe Checks · Root Read-Only",
                 pill_text=probe_pill,
                 pill_color=probe_color,
+                source="probe",
             )
         )
         for item in probe_items:
@@ -1326,6 +1419,7 @@ class VrrDoctorWindow(QMainWindow):
                 "Live VRR Log · Replug Capture",
                 pill_text=log_pill,
                 pill_color=log_color,
+                source="log",
             )
         )
         for item in log_items:
@@ -1336,8 +1430,8 @@ class VrrDoctorWindow(QMainWindow):
         self.patch_status_lbl.setText(patch_note)
         self.report_box.setPlainText(build_sanitized_report(self.sys_info, [rep]))
 
-    def _confirm_missing_diagnostics(self, anyway_label: str) -> bool:
-        """Prompt when copying/sharing a report missing Deep Probe and/or VRR Log.
+    def _confirm_report_readiness(self, *, is_open_browser: bool) -> bool:
+        """Combined single pre-flight dialog for missing AND/OR cached Deep Probe & VRR Log.
 
         Returns True to proceed copying/sharing now, False if cancelled or a check was started.
         """
@@ -1349,98 +1443,105 @@ class VrrDoctorWindow(QMainWindow):
             rep.kernel_vrr_log is None
             or rep.kernel_vrr_log.get("replug_detected") is False
         )
-        if not missing_probe and not missing_log:
+        cached_probe = rep.probe_executed and rep.probe_cached
+        cached_log = rep.kernel_vrr_log is not None and not missing_log and rep.log_cached
+
+        if not (missing_probe or missing_log or cached_probe or cached_log):
             return True
 
         is_dp = rep.short_name.startswith("DP-")
         is_working = rep.vrr_capable == 1
-        both_missing = missing_probe and missing_log
+        any_cached = cached_probe or cached_log
+        any_missing = missing_probe or missing_log
 
-        bullets: list[str] = []
-        if missing_probe:
-            if is_dp:
-                bullets.append(
-                    "• Deep Probe (DPCD): the refresh-rate range (Hz) Linux accepted and whether your "
-                    "monitor allows FreeSync over the DisplayPort cable."
-                )
+        sections: list[str] = []
+        if any_missing:
+            m_bullets: list[str] = []
+            if missing_probe:
+                if is_dp:
+                    m_bullets.append(
+                        "• Deep Probe (DPCD): accepted Hz range and whether your monitor allows FreeSync over DisplayPort."
+                    )
+                else:
+                    m_bullets.append(
+                        "• Deep Probe: accepted Hz range for VRR (DPCD applies only to DisplayPort)."
+                    )
+            if missing_log:
+                if rep.kernel_vrr_log is not None and rep.kernel_vrr_log.get("replug_detected") is False:
+                    m_bullets.append(
+                        "• VRR Log (cable replug): previous attempt timed out without detecting a replug — try again (~10s)."
+                    )
+                else:
+                    m_bullets.append(
+                        "• VRR Log (cable replug): exact yes/no decision your graphics driver made on reconnect (~10s)."
+                    )
+            if is_working:
+                lead = "VRR is already working — if possible, please run the missing check(s) for a complete reference report:"
             else:
-                bullets.append(
-                    "• Deep Probe: the exact refresh-rate range (Hz) Linux accepted for VRR "
-                    "(DPCD checks apply only to DisplayPort outputs)."
+                st_txt = (
+                    "VRR status could not be confirmed yet."
+                    if rep.vrr_capable is None
+                    else "VRR is not working on this display yet."
                 )
-        if missing_log:
-            bullets.append(
-                "• VRR Log (cable replug): the exact yes/no decision your graphics driver made when "
-                "your monitor connected (takes ~10s, unplug & plug back in once)."
+                lead = f"{st_txt} Please run the missing check(s) below before sending — otherwise troubleshooting is very limited:"
+            sections.append(lead + "\n" + "\n".join(m_bullets))
+
+        if any_cached:
+            probe_lbl = "Deep Probe (DPCD)" if is_dp else "Deep Probe"
+            c_names: list[str] = []
+            if cached_probe:
+                c_names.append(f"• {probe_lbl}")
+            if cached_log:
+                c_names.append("• VRR Log (cable replug)")
+            sections.append(
+                "Cached results from an earlier run (kept across Rescan):\n"
+                + "\n".join(c_names)
+                + "\nIf you changed monitor OSD settings, DP version, cables, or adapters since then, "
+                "these values may be outdated — re-run them for fresh data."
             )
 
-        if both_missing:
-            title = "Complete Report Recommended" if is_working else "Deep Probe & VRR Log Needed"
-            heading = (
-                "Add Deep Probe & VRR Log If Possible"
-                if is_working
-                else "Please Run Deep Probe & VRR Log First"
-            )
-            accept_text = "Run Deep Probe First"
-            action = "probe"
-            after_note = "After Deep Probe finishes, click VRR Log right next to it for the full report."
-        elif missing_probe:
-            title = "Deep Probe Recommended" if is_working else "Deep Probe Needed"
-            heading = "Run Deep Probe If Possible" if is_working else "Please Run Deep Probe First"
-            accept_text = "Run Deep Probe First"
-            action = "probe"
-            after_note = ""
+        need_count = int(missing_probe or cached_probe) + int(missing_log or cached_log)
+        if missing_probe:
+            accept_text, action = "Run Deep Probe First", "probe"
+        elif missing_log:
+            accept_text, action = "Run VRR Log First", "log"
+        elif cached_probe:
+            accept_text, action = "Re-run Deep Probe", "probe"
         else:
-            title = "VRR Log Recommended" if is_working else "VRR Log Needed"
-            heading = "Run VRR Log If Possible" if is_working else "Please Run VRR Log First"
-            accept_text = "Run VRR Log First"
-            action = "log"
-            after_note = ""
+            accept_text, action = "Re-run VRR Log", "log"
 
-        missing_text = "\n".join(bullets)
-        noun = "checks" if both_missing else "check"
-        pron = "these" if both_missing else "this"
-        if is_working:
-            kind = "info"
-            lead = (
-                f"VRR is already working on this display — if possible, please include the missing "
-                f"{noun} below so we have a complete reference report for your monitor:"
-            )
-            tail = (
-                "Totally optional, and both checks keep your personal info private."
-                if both_missing
-                else "Totally optional, and this check keeps your personal info private."
-            )
-        else:
+        if need_count > 1:
+            probe_lbl = "Deep Probe (DPCD)" if is_dp else "Deep Probe"
+            other = "VRR Log" if action == "probe" else probe_lbl
+            sections.append(f"After this finishes, run/re-run {other} right beside it for a complete, fresh report.")
+
+        if any_cached:
+            middle_text = "Acknowledge, Copy && Open" if is_open_browser else "Acknowledge && Copy"
             kind = "warning"
-            status_lead = (
-                "VRR status could not be confirmed on this display yet."
-                if rep.vrr_capable is None
-                else "VRR is not working on this display yet."
-            )
-            lead = (
-                f"{status_lead} Please run the missing {noun} below "
-                "before sending your report — otherwise troubleshooting is very limited:"
-            )
-            tail = f"Running {pron} first usually lets us pinpoint the exact blocker on the first try."
-
-        parts = [lead, missing_text]
-        if after_note:
-            parts.append(after_note)
-        parts.append(tail)
-        msg = "\n\n".join(parts)
+            title = "Cached Results May Be Outdated" if not any_missing else "Incomplete & Cached Report"
+            heading = "Refresh Cached Checks Before Sending?" if not any_missing else "Complete & Refresh Report First?"
+        elif is_working:
+            middle_text = "Copy && Open Anyway" if is_open_browser else "Copy Anyway"
+            kind = "info"
+            title = "Complete Report Recommended"
+            heading = "Add Missing Check(s) If Possible"
+        else:
+            middle_text = "Copy && Open Anyway" if is_open_browser else "Copy Anyway"
+            kind = "warning"
+            title = "Complete Report Needed"
+            heading = "Please Run Missing Check(s) First"
 
         dlg = StyledDialog(
             self,
             window_title=title,
             heading=heading,
-            message=msg,
+            message="\n\n".join(sections),
             kind=kind,
             accept_text=accept_text,
-            middle_text=anyway_label,
+            middle_text=middle_text,
             cancel_text="Cancel",
             default_accept=False,
-            min_width=520,
+            min_width=530,
         )
         rc = dlg.exec()
         if rc == 2:
@@ -1458,7 +1559,7 @@ class VrrDoctorWindow(QMainWindow):
         if not report.strip():
             self.statusBar().showMessage("No diagnostic report is ready to copy yet.")
             return
-        if not self._confirm_missing_diagnostics("Copy Anyway"):
+        if not self._confirm_report_readiness(is_open_browser=False):
             return
         QApplication.clipboard().setText(report)
         self.statusBar().showMessage("Copied sanitized report to clipboard (no serials/paths/usernames).")
@@ -1466,7 +1567,7 @@ class VrrDoctorWindow(QMainWindow):
     def _copy_and_open_feedback(self, url: str, target_name: str) -> None:
         report = self.report_box.toPlainText()
         copied = bool(report.strip())
-        if copied and not self._confirm_missing_diagnostics("Copy && Open Anyway"):
+        if copied and not self._confirm_report_readiness(is_open_browser=True):
             return
         if copied:
             QApplication.clipboard().setText(report)
